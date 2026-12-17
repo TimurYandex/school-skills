@@ -79,17 +79,19 @@ function errlog(msg) {
 }
 
 // Возобновление: пары (журнал|ученик), уже доведённые до финала.
-const FINAL = new Set(['saved', 'already_done', 'cancel', 'dry_run', 'no_button', 'skipped_done']);
-function loadDone() {
+// 'dry_run' — финал только в dry-режиме: репетиция не должна «отравлять»
+// возобновление боевого прогона (боевой прогон после --dry-run обязан работать).
+const FINAL = new Set(['saved', 'already_done', 'dry_run', 'no_button', 'skipped_done']);
+function loadDone(progressFile, isDryRun) {
   const done = new Set();
-  if (!fs.existsSync(PROGRESS)) return done;
-  for (const line of fs.readFileSync(PROGRESS, 'utf8').split('\n')) {
+  if (!fs.existsSync(progressFile)) return done;
+  for (const line of fs.readFileSync(progressFile, 'utf8').split('\n')) {
     if (!line.trim()) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     if (!o.journalId || !o.studentKey) continue;
     const key = o.journalId + '|' + o.studentKey;
     if (o.event === 'start') done.delete(key);          // был начат, не завершён -> повторим
-    else if (FINAL.has(o.event)) done.add(key);
+    else if (FINAL.has(o.event) && !(o.event === 'dry_run' && !isDryRun)) done.add(key);
   }
   return done;
 }
@@ -358,9 +360,9 @@ async function runAll(page, done) {
 }
 
 // ---------------------------------------------------------------- запуск
-(async () => {
+async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
-  const done = loadDone();
+  const done = loadDone(PROGRESS, DRY_RUN);
 
   log({ event: 'run_start', dryRun: DRY_RUN, onlyJournal: ONLY_JOURNAL, onlyStudent: ONLY_STUDENT, target: TARGET_ANSWER });
 
@@ -397,4 +399,8 @@ async function runAll(page, done) {
     if (ctx) await ctx.close().catch(() => {});
   }
   process.exit(exitCode);
-})();
+}
+
+// Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
+module.exports = { loadDone };
+if (require.main === module) main();
