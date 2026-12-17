@@ -1,0 +1,400 @@
+#!/usr/bin/env node
+/**
+ * school-skills.js — автономная автоматизация «Оценка учебных умений» в МЭШ (school.mos.ru)
+ *
+ * Программа: открыть журнал учителя -> собрать ВСЕ журналы (выпадающий список в шапке)
+ * -> в каждом журнале перебрать ВСЕХ учеников по порядку -> для каждого:
+ *   клик по имени -> карточка -> «Оценить учебные умения» (или «Повторно оценить…»)
+ *   -> панель: если везде целевой ответ -> Отмена; иначе -> выбрать целевой ответ
+ *      во всех группах -> Сохранить -> Закрыть.
+ *
+ * Лог: progress.jsonl — по строке на событие, дописывается сразу. По нему скрипт
+ * возобновляется после падения (завершённые пары журнал+ученик пропускаются).
+ * Ошибки: errors.log + скриншоты в screenshots/.
+ *
+ * Запуск:
+ *   node school-skills.js                                   # все журналы, все ученики
+ *   node school-skills.js --dry-run                         # пройти всё, НЕ сохраняя
+ *   node school-skills.js --journal "Информатика 9-Г 1гр"   # только этот журнал (подстрока)
+ *   node school-skills.js --journal 12964155                # журнал по ID
+ *   node school-skills.js --journal "…" --student "Илюшик Ольга"  # только этот ученик
+ *   При несовпадении журнала или ученика — ничего не делается (exit 0, в логе причина).
+ *
+ * Требование: Chrome с указанным профилем должен быть ЗАКРЫТ перед запуском.
+ */
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { chromium } = require('playwright');
+
+// ---------------------------------------------------------------- аргументы
+const argv = process.argv.slice(2);
+function argVal(name) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === name && i + 1 < argv.length) return argv[i + 1];
+    if (a.startsWith(name + '=')) return a.slice(name.length + 1);
+  }
+  return null;
+}
+const DRY_RUN = argv.includes('--dry-run');
+const ONLY_JOURNAL = argVal('--journal');   // имя (подстрока, регистронезависимо) или числовой ID
+const ONLY_STUDENT = argVal('--student');   // точное имя ученика внутри журнала
+const CONFIG_PATH = argVal('--config') || path.join(__dirname, 'school-config.json');
+
+const CFG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+const TARGET_ANSWER = CFG.targetAnswer || 'Почти всегда';
+const OUT_DIR = CFG.outDir || __dirname;
+const PROGRESS = path.join(OUT_DIR, 'progress.jsonl');
+const ERRLOG = path.join(OUT_DIR, 'errors.log');
+const SHOTS = path.join(OUT_DIR, 'screenshots');
+
+const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+// ---------------------------------------------------------------- селекторы (проверены на живой странице)
+const SEL = {
+  journalSelect: '[data-test-id="leftControlHeadSelectGroup-selectSingleWrapper"]',
+  journalItem: '[data-test-id^="leftControlHeadSelectGroup-"][data-test-id$="-listItemBox"]',
+  studentMarker: '[data-test-id^="studentCellInfoComments-"]',
+  sidePage: '[data-test-id="undefined-sidePage"]',
+  optionWrap: '[data-test-id="undefined-switchTemplateContainer"]',
+  footerPrimary: '[data-test-id="undefined-footerSidePage-actionBarPrimaryButton"]',
+  footerSecondary: '[data-test-id="undefined-footerSidePage-actionBarSecondaryButton"]',
+};
+// порядок вариантов внутри одной группы (проверен): 0..4
+const OPT_INDEX = { 'Почти никогда': 0, 'Редко': 1, 'Часто': 2, 'Почти всегда': 3, 'Затрудняюсь ответить': 4 };
+
+// ---------------------------------------------------------------- лог
+function stamp() { return new Date().toISOString(); }
+function log(ev) {
+  const line = JSON.stringify(Object.assign({ t: stamp() }, ev));
+  fs.appendFileSync(PROGRESS, line + '\n');
+  console.log(line);
+}
+function errlog(msg) {
+  fs.appendFileSync(ERRLOG, stamp() + '  ' + msg + '\n');
+  console.error(msg);
+}
+
+// Возобновление: пары (журнал|ученик), уже доведённые до финала.
+const FINAL = new Set(['saved', 'already_done', 'cancel', 'dry_run', 'no_button', 'skipped_done']);
+function loadDone() {
+  const done = new Set();
+  if (!fs.existsSync(PROGRESS)) return done;
+  for (const line of fs.readFileSync(PROGRESS, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    if (!o.journalId || !o.studentKey) continue;
+    const key = o.journalId + '|' + o.studentKey;
+    if (o.event === 'start') done.delete(key);          // был начат, не завершён -> повторим
+    else if (FINAL.has(o.event)) done.add(key);
+  }
+  return done;
+}
+
+// ---------------------------------------------------------------- мелкие действия
+async function dismissCookie(page) {
+  try {
+    const b = page.locator('button:has-text("Хорошо")');
+    if (await b.count() && await b.first().isVisible().catch(() => false)) {
+      await b.first().click({ timeout: 2000 });
+    }
+  } catch { /* не критично */ }
+}
+
+async function cardOpen(page) {
+  return page.evaluate(() => /Информация об учащемся/.test(document.body.innerText));
+}
+
+// Закрыть карточку ученика. Escape карточку НЕ закрывает (проверено на живой странице);
+// работает повторный клик по тому же имени — он работает как тогглер.
+async function closeCard(page, name) {
+  if (!(await cardOpen(page).catch(() => false))) return;
+  await page.locator(`span[title="${name}"]`).first().click({ timeout: 5000 }).catch(() => {});
+  await page.waitForTimeout(150);
+}
+
+async function shot(page, tag) {
+  try {
+    fs.mkdirSync(SHOTS, { recursive: true });
+    const f = path.join(SHOTS, tag.replace(/[^\w\-.\u0400-\u04FF ]/g, '_') + '.png');
+    await page.screenshot({ path: f });
+    return f;
+  } catch { return null; }
+}
+
+// ---------------------------------------------------------------- сбор журналов
+// Открывает /journal/my, заходит в первый попавшийся журнал, раскрывает выпадающий
+// список журналов и читает их все (ID журнала зашит в data-test-id пункта).
+async function collectJournals(page) {
+  await page.goto(CFG.startUrl, { timeout: CFG.navTimeoutMs });
+  await dismissCookie(page);
+
+  const firstLink = page.locator('a[href*="study-process/journal/my/"]').first();
+  await firstLink.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
+  await firstLink.click();
+  await page.waitForSelector(SEL.journalSelect, { timeout: CFG.navTimeoutMs });
+
+  await page.locator(SEL.journalSelect).click();
+  const items = page.locator(SEL.journalItem);
+  await items.first().waitFor({ state: 'visible', timeout: 8000 });
+
+  const list = [];
+  const n = await items.count();
+  for (let i = 0; i < n; i++) {
+    const el = items.nth(i);
+    const dt = (await el.getAttribute('data-test-id')) || '';
+    const m = dt.match(/leftControlHeadSelectGroup-(\d+)-listItemBox/);
+    const name = norm(await el.textContent());
+    if (!m) { log({ event: 'journal_item_skipped', dataTestId: dt, name }); continue; }
+    list.push({ id: m[1], name });
+  }
+  await page.keyboard.press('Escape');
+  return list;
+}
+
+// ---------------------------------------------------------------- список учеников журнала
+// Реальный DOM строки: td > div... > [data-test-id="studentCellInfoComments-<ID>"]
+// и <span title="Фамилия Имя"> (именно span кликабелен, cursor:pointer).
+async function collectStudents(page) {
+  return page.evaluate((markerSel) => {
+    const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    const out = [];
+    const seen = new Set();
+    for (const row of document.querySelectorAll('table tr')) {
+      const cell = row.querySelector('td');
+      if (!cell) continue;
+      const marker = cell.querySelector(markerSel);
+      if (!marker) continue;
+      const m = (marker.getAttribute('data-test-id') || '').match(/studentCellInfoComments-(\d+)/);
+      const titled = [...cell.querySelectorAll('span[title]')]
+        .map((s) => norm(s.getAttribute('title')))
+        .filter(Boolean);
+      const name = titled.find((t) => /[А-ЯЁа-яё]/.test(t)) || '';
+      if (!name) continue;
+      const id = m ? m[1] : null;
+      const key = (id || name) + '|' + name;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id, name });
+    }
+    return out;
+  }, SEL.studentMarker);
+}
+
+// ---------------------------------------------------------------- один ученик
+// Возвращает 'assess' | 'reassess' | 'no_button'
+async function openStudentCard(page, name) {
+  await page.locator(`span[title="${name}"]`).first().click({ timeout: CFG.actionTimeoutMs });
+
+  // ВАЖНО: getByRole по умолчанию сопоставляет имя как ПОДСТРОКУ, поэтому
+  // «Оценить учебные умения» совпало бы и с «Повторно оценить учебные умения».
+  // Для неоценённого ученика текст ровно «Оценить учебные умения» -> exact: true.
+  const assess = page.getByRole('button', { name: 'Оценить учебные умения', exact: true });
+  const reassess = page.getByRole('button', { name: /Повторно оценить учебные умения/ });
+  try {
+    await Promise.race([
+      assess.waitFor({ state: 'visible', timeout: 8000 }),
+      reassess.waitFor({ state: 'visible', timeout: 8000 }),
+    ]);
+  } catch {
+    await closeCard(page, name);
+    return 'no_button';
+  }
+  if (await reassess.count() && await reassess.first().isVisible().catch(() => false)) {
+    await reassess.first().click();
+    return 'reassess';
+  }
+  await assess.first().click();
+  return 'assess';
+}
+
+// Панель может открыться в режиме просмотра (уже оценено) — перевести в редактирование
+async function ensureEditMode(page) {
+  const side = page.locator(SEL.sidePage);
+  await side.waitFor({ state: 'visible', timeout: CFG.actionTimeoutMs });
+  const radios = side.locator('input[type="radio"]');
+  if (await radios.count() === 0) {
+    await side.locator(SEL.footerPrimary).waitFor({ state: 'visible', timeout: 5000 });
+    await side.locator(SEL.footerPrimary).click();
+    await radios.first().waitFor({ state: 'attached', timeout: 5000 });
+  }
+}
+
+// Сколько групп в панели и в скольких уже стоит целевой ответ
+async function readPanelState(page) {
+  return page.evaluate(({ sel, targetIdx }) => {
+    const side = document.querySelector(sel);
+    if (!side) return { groups: 0, targetChecked: 0 };
+    const wraps = [...side.querySelectorAll('[data-test-id="undefined-switchTemplateContainer"]')];
+    const groups = Math.floor(wraps.length / 5);
+    let targetChecked = 0;
+    for (let g = 0; g < groups; g++) {
+      const w = wraps[g * 5 + targetIdx];
+      const inp = w && w.querySelector('input[type="radio"]');
+      if (inp && inp.checked) targetChecked++;
+    }
+    return { groups, targetChecked };
+  }, { sel: SEL.sidePage, targetIdx: OPT_INDEX[TARGET_ANSWER] });
+}
+
+// Выставить целевой ответ во всех группах.
+// ВАЖНО: сам input[type=radio] кликнуть нельзя — он перекрыт span'ом
+// ("intercepts pointer events"), кликаем по обёртке варианта.
+async function setAllTarget(page) {
+  const wraps = page.locator(SEL.sidePage).locator(SEL.optionWrap);
+  const n = await wraps.count();
+  const groups = Math.floor(n / 5);
+  const idx = OPT_INDEX[TARGET_ANSWER];
+  for (let g = 0; g < groups; g++) {
+    await wraps.nth(g * 5 + idx).click({ timeout: CFG.actionTimeoutMs });
+    await page.waitForTimeout(CFG.slowMoMs);
+  }
+  return groups;
+}
+
+async function savePanel(page) {
+  const save = page.locator(SEL.sidePage).locator('button:has-text("Сохранить")');
+  await save.waitFor({ state: 'visible', timeout: 5000 });
+  if (await save.isDisabled()) return false;   // нечего сохранять (изменений нет)
+  await save.click();
+  const close = page.locator(SEL.sidePage).locator(SEL.footerSecondary);
+  await close.waitFor({ state: 'visible', timeout: 8000 });
+  await close.click();                        // «Закрыть»
+  return true;
+}
+
+async function cancelPanel(page) {
+  const side = page.locator(SEL.sidePage);
+  const cancel = side.locator('button:has-text("Отмена")');
+  if (await cancel.count()) await cancel.click().catch(() => {});
+  const close = side.locator(SEL.footerSecondary);
+  if (await close.count() && await close.isVisible().catch(() => false)) await close.click().catch(() => {});
+}
+
+async function processStudent(page, journal, student, done) {
+  const skey = student.id || student.name;
+  const base = { journalId: journal.id, journalName: journal.name, student: student.name, studentKey: skey };
+  if (done.has(journal.id + '|' + skey)) { log(Object.assign({ event: 'skipped_done' }, base)); return; }
+
+  log(Object.assign({ event: 'start' }, base));
+  try {
+    const kind = await openStudentCard(page, student.name);
+    if (kind === 'no_button') { log(Object.assign({ event: 'no_button' }, base)); return; }
+
+    await ensureEditMode(page);
+    const st = await readPanelState(page);
+
+    if (st.groups > 0 && st.targetChecked === st.groups) {
+      await cancelPanel(page);
+      await closeCard(page, student.name);
+      log(Object.assign({ event: DRY_RUN ? 'dry_run' : 'already_done', groups: st.groups }, base));
+      return;
+    }
+
+    const groups = await setAllTarget(page);
+    if (DRY_RUN) {
+      await cancelPanel(page);
+      await closeCard(page, student.name);
+      log(Object.assign({ event: 'dry_run', groups }, base));
+      return;
+    }
+
+    const saved = await savePanel(page);
+    await closeCard(page, student.name);
+    log(Object.assign({ event: saved ? 'saved' : 'save_disabled', groups }, base));
+  } catch (e) {
+    const f = await shot(page, `err_${journal.id}_${student.name}`);
+    errlog(`ученик ${student.name} (журнал ${journal.name}): ${e.message}${f ? ' | скрин: ' + f : ''}`);
+    log(Object.assign({ event: 'error', error: String(e.message).slice(0, 300) }, base));
+    await cancelPanel(page).catch(() => {});
+    await closeCard(page, student.name);
+  }
+}
+
+// ---------------------------------------------------------------- основная часть
+// Вынесена в функцию, чтобы ранний выход закрывал браузер (return, а не process.exit).
+async function runAll(page, done) {
+  let journals = await collectJournals(page);
+  log({ event: 'journals_found', count: journals.length, list: journals.map((j) => j.id + ' ' + j.name) });
+
+  if (ONLY_JOURNAL) {
+    const q = ONLY_JOURNAL.trim();
+    const isId = /^\d+$/.test(q);
+    journals = journals.filter((j) => (isId ? j.id === q : j.name.toLowerCase().includes(q.toLowerCase())));
+    if (journals.length === 0) {
+      log({ event: 'journal_not_found', query: ONLY_JOURNAL });
+      console.log('Журнал не найден — ничего не делаю.');
+      return;
+    }
+  }
+
+  for (const j of journals) {
+    log({ journalId: j.id, journalName: j.name, event: 'journal_start' });
+    await page.goto(`${CFG.startUrl}/${j.id}`, { timeout: CFG.navTimeoutMs });
+    await dismissCookie(page);
+    await page.waitForSelector(SEL.studentMarker, { timeout: CFG.navTimeoutMs });
+
+    let students = await collectStudents(page);
+
+    if (ONLY_JOURNAL && ONLY_STUDENT) {
+      students = students.filter((s) => norm(s.name) === norm(ONLY_STUDENT));
+      if (students.length === 0) {
+        log({ journalId: j.id, journalName: j.name, event: 'student_not_found', query: ONLY_STUDENT });
+        console.log('Ученик не найден в журнале — ничего не делаю.');
+        return;
+      }
+    }
+    log({ journalId: j.id, journalName: j.name, event: 'students_found', count: students.length });
+
+    for (const s of students) {
+      await processStudent(page, j, s, done);
+      await page.waitForTimeout(CFG.slowMoMs);
+    }
+    log({ journalId: j.id, journalName: j.name, event: 'journal_done' });
+  }
+}
+
+// ---------------------------------------------------------------- запуск
+(async () => {
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  const done = loadDone();
+
+  log({ event: 'run_start', dryRun: DRY_RUN, onlyJournal: ONLY_JOURNAL, onlyStudent: ONLY_STUDENT, target: TARGET_ANSWER });
+
+  if (ONLY_STUDENT && !ONLY_JOURNAL) {
+    errlog('--student имеет смысл только вместе с --journal');
+    process.exit(2);
+  }
+
+  let ctx = null;
+  let exitCode = 0;
+  try {
+    ctx = await chromium.launchPersistentContext(CFG.userDataDir, {
+      channel: 'chrome',
+      headless: false,
+      args: ['--profile-directory=' + CFG.profileDirectory],
+    });
+    const page = ctx.pages()[0] || (await ctx.newPage());
+    page.setDefaultTimeout(CFG.actionTimeoutMs);
+    page.setDefaultNavigationTimeout(CFG.navTimeoutMs);
+
+    await runAll(page, done);
+  } catch (e) {
+    if (ctx) {
+      const p = ctx.pages()[0];
+      const f = p ? await shot(p, 'err_fatal') : null;
+      errlog('фатальная ошибка: ' + e.message + (f ? ' | скрин: ' + f : ''));
+    } else {
+      errlog('фатальная ошибка (браузер не поднят — возможно, Chrome с этим профилем открыт): ' + e.message);
+    }
+    log({ event: 'fatal', error: String(e.message).slice(0, 500) });
+    exitCode = 1;
+  } finally {
+    log({ event: 'run_end', code: exitCode });
+    if (ctx) await ctx.close().catch(() => {});
+  }
+  process.exit(exitCode);
+})();
