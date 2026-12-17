@@ -122,12 +122,13 @@ function attrEsc(s) {
 }
 
 // Локатор кликабельного имени ученика. При наличии ID привязан к ЕГО строке таблицы
-// (data-test-id="studentCellInfoComments-<id>") — клик не уйдёт в однофамильца из другой строки;
-// без ID — фолбэк по title.
+// (tr, содержащий data-test-id="studentCellInfoComments-<id>") — клик не уйдёт в
+// однофамильца из другой строки; форма tr:has(...) работает независимо от того,
+// лежит ли span имени внутри маркера или рядом с ним. Без ID — фолбэк по title.
 function studentLocator(page, student) {
   const title = attrEsc(student.name);
   if (student.id) {
-    return page.locator(`[data-test-id="studentCellInfoComments-${student.id}"] span[title="${title}"]`);
+    return page.locator(`tr:has([data-test-id="studentCellInfoComments-${student.id}"]) span[title="${title}"]`);
   }
   return page.locator(`span[title="${title}"]`);
 }

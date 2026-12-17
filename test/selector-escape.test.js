@@ -20,7 +20,9 @@ test('attrEsc: кавычка и обратный слэш экранирова�
 test('studentLocator: с id — привязка к строке таблицы, имя экранировано', () => {
   const fakePage = { locator: (sel) => sel };
   const sel = studentLocator(fakePage, { id: '123', name: "О'Брайен \\ Тест" });
-  assert.equal(sel, '[data-test-id="studentCellInfoComments-123"] span[title="О\\\'Брайен \\\\ Тест"]');
+  // tr:has(...) привязывает клик к строке таблицы независимо от того,
+  // лежит ли span внутри маркера или рядом с ним (обе формы DOM в МЭШ возможны).
+  assert.equal(sel, 'tr:has([data-test-id="studentCellInfoComments-123"]) span[title="О\\\'Брайен \\\\ Тест"]');
 });
 
 test('studentLocator: без id — фолбэк по title', () => {
