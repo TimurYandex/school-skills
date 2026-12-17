@@ -20,7 +20,10 @@
  *   node school-skills.js --journal "…" --student "Илюшик Ольга"  # только этот ученик
  *   При несовпадении журнала или ученика — ничего не делается (exit 0, в логе причина).
  *
- * Требование: Chrome с указанным профилем должен быть ЗАКРЫТ перед запуском.
+ * Профиль браузера: в school-config.json должен быть УКАЗАН ОТДЕЛЬНЫЙ каталог
+ * (chrome-automation-profile в этой папке), а НЕ дефолтный "...Google\Chrome\User Data":
+ * с Chrome 136 дефолтный профиль автоматизировать нельзя. Ваш обычный Chrome можно
+ * не закрывать. Первый вход в school.mos.ru — один раз: первый-вход-в-школу.bat.
  */
 
 'use strict';
@@ -44,7 +47,8 @@ const ONLY_JOURNAL = argVal('--journal');   // имя (подстрока, ре�
 const ONLY_STUDENT = argVal('--student');   // точное имя ученика внутри журнала
 const CONFIG_PATH = argVal('--config') || path.join(__dirname, 'school-config.json');
 
-const CFG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+// "BOM" в начале файла (его добавляет, например, Блокнот) ломает JSON.parse — убираем.
+const CFG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, ''));
 const TARGET_ANSWER = CFG.targetAnswer || 'Почти всегда';
 const OUT_DIR = CFG.outDir || __dirname;
 const PROGRESS = path.join(OUT_DIR, 'progress.jsonl');
@@ -52,6 +56,17 @@ const ERRLOG = path.join(OUT_DIR, 'errors.log');
 const SHOTS = path.join(OUT_DIR, 'screenshots');
 
 const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+// С Chrome 136 флаги отладки (--remote-debugging-*) игнорируются в ДЕФОЛТНОМ каталоге
+// данных Chrome ("...\Google\Chrome\User Data") — браузер открывается, но скрипт им
+// управлять не может. Проверяем это сразу, чтобы сразу дать понятную ошибку.
+function isDefaultChromeUserDataDir(dir, env) {
+  env = env || process.env;
+  if (!dir || !env.LOCALAPPDATA) return false;
+  const def = path.win32.normalize(path.join(env.LOCALAPPDATA, 'Google', 'Chrome', 'User Data')).toLowerCase();
+  const got = path.win32.normalize(path.resolve(dir)).toLowerCase();
+  return got === def;
+}
 
 // ---------------------------------------------------------------- селекторы (проверены на живой странице)
 const SEL = {
@@ -415,6 +430,10 @@ async function main() {
     errlog('targetAnswer "' + TARGET_ANSWER + '" недопустим; можно: ' + OPTS.join(', '));
     process.exit(2);
   }
+  if (isDefaultChromeUserDataDir(CFG.userDataDir)) {
+    errlog('userDataDir в school-config.json — дефолтный каталог Chrome ("User Data"). С Chrome 136 его автоматизировать нельзя: окно откроется, но управлять им не получится. Укажите в school-config.json отдельную папку (например, chrome-automation-profile в этой папке) и profileDirectory "Default"; первый вход в school.mos.ru — файл первый-вход-в-школу.bat.');
+    process.exit(2);
+  }
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const done = loadDone(PROGRESS, DRY_RUN);
@@ -452,5 +471,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir };
 if (require.main === module) main();

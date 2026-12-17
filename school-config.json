@@ -1,6 +1,6 @@
 {
-  "userDataDir": "C:\\Users\\timur\\AppData\\Local\\Google\\Chrome\\User Data",
-  "profileDirectory": "Profile 2",
+  "userDataDir": "Z:\\Strata\\school-auto\\chrome-automation-profile",
+  "profileDirectory": "Default",
   "startUrl": "https://school.mos.ru/teacher/study-process/journal/my",
   "targetAnswer": "Почти всегда",
   "slowMoMs": 300,
