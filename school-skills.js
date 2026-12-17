@@ -115,11 +115,28 @@ async function cardOpen(page) {
   return page.evaluate(() => /Информация об учащемся/.test(document.body.innerText));
 }
 
+// ---------------------------------------------------------------- клик по ученику
+// Экранирование символов имени для значения в CSS-атрибутных кавычках (span[title="..."]).
+function attrEsc(s) {
+  return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, "\\'");
+}
+
+// Локатор кликабельного имени ученика. При наличии ID привязан к ЕГО строке таблицы
+// (data-test-id="studentCellInfoComments-<id>") — клик не уйдёт в однофамильца из другой строки;
+// без ID — фолбэк по title.
+function studentLocator(page, student) {
+  const title = attrEsc(student.name);
+  if (student.id) {
+    return page.locator(`[data-test-id="studentCellInfoComments-${student.id}"] span[title="${title}"]`);
+  }
+  return page.locator(`span[title="${title}"]`);
+}
+
 // Закрыть карточку ученика. Escape карточку НЕ закрывает (проверено на живой странице);
 // работает повторный клик по тому же имени — он работает как тогглер.
-async function closeCard(page, name) {
+async function closeCard(page, student) {
   if (!(await cardOpen(page).catch(() => false))) return;
-  await page.locator(`span[title="${name}"]`).first().click({ timeout: 5000 }).catch(() => {});
+  await studentLocator(page, student).first().click({ timeout: 5000 }).catch(() => {});
   await page.waitForTimeout(150);
 }
 
@@ -193,8 +210,8 @@ async function collectStudents(page) {
 
 // ---------------------------------------------------------------- один ученик
 // Возвращает 'assess' | 'reassess' | 'no_button'
-async function openStudentCard(page, name) {
-  await page.locator(`span[title="${name}"]`).first().click({ timeout: CFG.actionTimeoutMs });
+async function openStudentCard(page, student) {
+  await studentLocator(page, student).first().click({ timeout: CFG.actionTimeoutMs });
 
   // ВАЖНО: getByRole по умолчанию сопоставляет имя как ПОДСТРОКУ, поэтому
   // «Оценить учебные умения» совпало бы и с «Повторно оценить учебные умения».
@@ -207,7 +224,7 @@ async function openStudentCard(page, name) {
       reassess.waitFor({ state: 'visible', timeout: 8000 }),
     ]);
   } catch {
-    await closeCard(page, name);
+    await closeCard(page, student);
     return 'no_button';
   }
   if (await reassess.count() && await reassess.first().isVisible().catch(() => false)) {
@@ -288,7 +305,7 @@ async function processStudent(page, journal, student, done) {
 
   log(Object.assign({ event: 'start' }, base));
   try {
-    const kind = await openStudentCard(page, student.name);
+    const kind = await openStudentCard(page, student);
     if (kind === 'no_button') { log(Object.assign({ event: 'no_button' }, base)); return; }
 
     await ensureEditMode(page);
@@ -296,7 +313,7 @@ async function processStudent(page, journal, student, done) {
 
     if (st.groups > 0 && st.targetChecked === st.groups) {
       await cancelPanel(page);
-      await closeCard(page, student.name);
+      await closeCard(page, student);
       log(Object.assign({ event: DRY_RUN ? 'dry_run' : 'already_done', groups: st.groups }, base));
       return;
     }
@@ -304,20 +321,20 @@ async function processStudent(page, journal, student, done) {
     const groups = await setAllTarget(page);
     if (DRY_RUN) {
       await cancelPanel(page);
-      await closeCard(page, student.name);
+      await closeCard(page, student);
       log(Object.assign({ event: 'dry_run', groups }, base));
       return;
     }
 
     const saved = await savePanel(page);
-    await closeCard(page, student.name);
+    await closeCard(page, student);
     log(Object.assign({ event: saved ? 'saved' : 'save_disabled', groups }, base));
   } catch (e) {
     const f = await shot(page, `err_${journal.id}_${student.name}`);
     errlog(`ученик ${student.name} (журнал ${journal.name}): ${e.message}${f ? ' | скрин: ' + f : ''}`);
     log(Object.assign({ event: 'error', error: String(e.message).slice(0, 300) }, base));
     await cancelPanel(page).catch(() => {});
-    await closeCard(page, student.name);
+    await closeCard(page, student);
   }
 }
 
@@ -425,5 +442,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator };
 if (require.main === module) main();
