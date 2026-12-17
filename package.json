@@ -1,0 +1,16 @@
+{
+  "name": "school-auto",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Автоматизация «Оценка учебных умений» в МЭШ (school.mos.ru) через Playwright",
+  "main": "school-skills.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "playwright": "1.66.0"
+  }
+}
