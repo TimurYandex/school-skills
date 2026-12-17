@@ -63,8 +63,13 @@ const SEL = {
   footerPrimary: '[data-test-id="undefined-footerSidePage-actionBarPrimaryButton"]',
   footerSecondary: '[data-test-id="undefined-footerSidePage-actionBarSecondaryButton"]',
 };
-// порядок вариантов внутри одной группы (проверен): 0..4
-const OPT_INDEX = { 'Почти никогда': 0, 'Редко': 1, 'Часто': 2, 'Почти всегда': 3, 'Затрудняюсь ответить': 4 };
+// Порядок вариантов внутри одной группы (проверен на живой странице): он же — порядок
+// radio в панели. Единственный источник правды: размер группы и индексы берутся отсюда.
+const OPTS = ['Почти никогда', 'Редко', 'Часто', 'Почти всегда', 'Затрудняюсь ответить'];
+const GROUP_SIZE = OPTS.length;
+
+// Число ПОЛНЫХ групп по количеству обёрток вариантов (неполный хвост — не группа).
+function groupCount(wraps) { return Math.floor(wraps / GROUP_SIZE); }
 
 // ---------------------------------------------------------------- лог
 function stamp() { return new Date().toISOString(); }
@@ -227,19 +232,19 @@ async function ensureEditMode(page) {
 
 // Сколько групп в панели и в скольких уже стоит целевой ответ
 async function readPanelState(page) {
-  return page.evaluate(({ sel, targetIdx }) => {
+  return page.evaluate(({ sel, groupSize, targetIdx }) => {
     const side = document.querySelector(sel);
     if (!side) return { groups: 0, targetChecked: 0 };
     const wraps = [...side.querySelectorAll('[data-test-id="undefined-switchTemplateContainer"]')];
-    const groups = Math.floor(wraps.length / 5);
+    const groups = Math.floor(wraps.length / groupSize);
     let targetChecked = 0;
     for (let g = 0; g < groups; g++) {
-      const w = wraps[g * 5 + targetIdx];
+      const w = wraps[g * groupSize + targetIdx];
       const inp = w && w.querySelector('input[type="radio"]');
       if (inp && inp.checked) targetChecked++;
     }
     return { groups, targetChecked };
-  }, { sel: SEL.sidePage, targetIdx: OPT_INDEX[TARGET_ANSWER] });
+  }, { sel: SEL.sidePage, groupSize: GROUP_SIZE, targetIdx: OPTS.indexOf(TARGET_ANSWER) });
 }
 
 // Выставить целевой ответ во всех группах.
@@ -248,10 +253,10 @@ async function readPanelState(page) {
 async function setAllTarget(page) {
   const wraps = page.locator(SEL.sidePage).locator(SEL.optionWrap);
   const n = await wraps.count();
-  const groups = Math.floor(n / 5);
-  const idx = OPT_INDEX[TARGET_ANSWER];
+  const groups = groupCount(n);
+  const idx = OPTS.indexOf(TARGET_ANSWER);
   for (let g = 0; g < groups; g++) {
-    await wraps.nth(g * 5 + idx).click({ timeout: CFG.actionTimeoutMs });
+    await wraps.nth(g * GROUP_SIZE + idx).click({ timeout: CFG.actionTimeoutMs });
     await page.waitForTimeout(CFG.slowMoMs);
   }
   return groups;
@@ -379,6 +384,10 @@ async function main() {
     errlog('--student имеет смысл только вместе с --journal');
     process.exit(2);
   }
+  if (!OPTS.includes(TARGET_ANSWER)) {
+    errlog('targetAnswer "' + TARGET_ANSWER + '" недопустим; можно: ' + OPTS.join(', '));
+    process.exit(2);
+  }
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const done = loadDone(PROGRESS, DRY_RUN);
@@ -416,5 +425,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount };
 if (require.main === module) main();
