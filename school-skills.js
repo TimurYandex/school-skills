@@ -316,6 +316,20 @@ async function processStudent(page, journal, student, done) {
   }
 }
 
+// ---------------------------------------------------------------- CLI-фильтры (--journal / --student)
+// Чистые функции: по ним runAll решает, какие журналы и ученики обрабатывать.
+function matchJournals(journals, query) {
+  const q = String(query).trim();
+  if (/^\d+$/.test(q)) return journals.filter((j) => j.id === q);   // числовой query — точный ID
+  const low = q.toLowerCase();
+  return journals.filter((j) => j.name.toLowerCase().includes(low)); // иначе — подстрока имени
+}
+
+function matchStudents(students, name) {
+  const want = norm(name);
+  return students.filter((s) => norm(s.name) === want);              // только точное совпадение имени
+}
+
 // ---------------------------------------------------------------- основная часть
 // Вынесена в функцию, чтобы ранний выход закрывал браузер (return, а не process.exit).
 async function runAll(page, done) {
@@ -323,9 +337,7 @@ async function runAll(page, done) {
   log({ event: 'journals_found', count: journals.length, list: journals.map((j) => j.id + ' ' + j.name) });
 
   if (ONLY_JOURNAL) {
-    const q = ONLY_JOURNAL.trim();
-    const isId = /^\d+$/.test(q);
-    journals = journals.filter((j) => (isId ? j.id === q : j.name.toLowerCase().includes(q.toLowerCase())));
+    journals = matchJournals(journals, ONLY_JOURNAL);
     if (journals.length === 0) {
       log({ event: 'journal_not_found', query: ONLY_JOURNAL });
       console.log('Журнал не найден — ничего не делаю.');
@@ -342,11 +354,13 @@ async function runAll(page, done) {
     let students = await collectStudents(page);
 
     if (ONLY_JOURNAL && ONLY_STUDENT) {
-      students = students.filter((s) => norm(s.name) === norm(ONLY_STUDENT));
+      students = matchStudents(students, ONLY_STUDENT);
       if (students.length === 0) {
+        // Подстрока --journal могла совпасть с несколькими журналами: этот просто пропускаем,
+        // идём к следующему совпавшему журналу.
         log({ journalId: j.id, journalName: j.name, event: 'student_not_found', query: ONLY_STUDENT });
-        console.log('Ученик не найден в журнале — ничего не делаю.');
-        return;
+        console.log('Ученик не найден в журнале — пропускаю этот журнал.');
+        continue;
       }
     }
     log({ journalId: j.id, journalName: j.name, event: 'students_found', count: students.length });
@@ -361,15 +375,15 @@ async function runAll(page, done) {
 
 // ---------------------------------------------------------------- запуск
 async function main() {
-  fs.mkdirSync(OUT_DIR, { recursive: true });
-  const done = loadDone(PROGRESS, DRY_RUN);
-
-  log({ event: 'run_start', dryRun: DRY_RUN, onlyJournal: ONLY_JOURNAL, onlyStudent: ONLY_STUDENT, target: TARGET_ANSWER });
-
   if (ONLY_STUDENT && !ONLY_JOURNAL) {
     errlog('--student имеет смысл только вместе с --journal');
     process.exit(2);
   }
+
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  const done = loadDone(PROGRESS, DRY_RUN);
+
+  log({ event: 'run_start', dryRun: DRY_RUN, onlyJournal: ONLY_JOURNAL, onlyStudent: ONLY_STUDENT, target: TARGET_ANSWER });
 
   let ctx = null;
   let exitCode = 0;
@@ -402,5 +416,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone };
+module.exports = { loadDone, matchJournals, matchStudents };
 if (require.main === module) main();
