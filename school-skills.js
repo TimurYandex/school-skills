@@ -140,6 +140,13 @@ async function closeCard(page, student) {
   await page.waitForTimeout(150);
 }
 
+// Смерть страницы (закрыли вкладку / упал браузер) = немедленная остановка прогона:
+// бросаем отсюда — ошибка уйдёт в верхний catch -> один 'fatal' и exit 1,
+// а не по событию 'error' на каждого ученика.
+function ensurePageAlive(page) {
+  if (page.isClosed()) throw new Error('страница закрыта — прогон остановлен');
+}
+
 async function shot(page, tag) {
   try {
     fs.mkdirSync(SHOTS, { recursive: true });
@@ -299,6 +306,7 @@ async function cancelPanel(page) {
 }
 
 async function processStudent(page, journal, student, done) {
+  ensurePageAlive(page);
   const skey = student.id || student.name;
   const base = { journalId: journal.id, journalName: journal.name, student: student.name, studentKey: skey };
   if (done.has(journal.id + '|' + skey)) { log(Object.assign({ event: 'skipped_done' }, base)); return; }
@@ -368,6 +376,7 @@ async function runAll(page, done) {
   }
 
   for (const j of journals) {
+    ensurePageAlive(page);
     log({ journalId: j.id, journalName: j.name, event: 'journal_start' });
     await page.goto(`${CFG.startUrl}/${j.id}`, { timeout: CFG.navTimeoutMs });
     await dismissCookie(page);
@@ -442,5 +451,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive };
 if (require.main === module) main();
