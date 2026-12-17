@@ -162,6 +162,7 @@ Chrome закрывать не нужно. Первый раз по порядк
 | выпадающий список журналов | `[data-test-id="leftControlHeadSelectGroup-selectSingleWrapper"]` |
 | пункт журнала (ID внутри) | `[data-test-id^="leftControlHeadSelectGroup-"][data-test-id$="-listItemBox"]` |
 | маркер строки ученика (ID внутри) | `[data-test-id^="studentCellInfoComments-"]` |
+| список параллелей на /journal/my (клик = раскрыть) | `[data-test-id^="journalListSection-"]` |
 | кликабельное имя ученика | `span[title="<Фамилия Имя>"]` |
 | панель оценки | `[data-test-id="undefined-sidePage"]` |
 | вариант ответа (кликнуть сюда, не в input!) | `[data-test-id="undefined-switchTemplateContainer"]` (nth: 0..4 по порядку вариантов) |

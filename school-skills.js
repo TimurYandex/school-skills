@@ -73,8 +73,9 @@ const SEL = {
   journalSelect: '[data-test-id="leftControlHeadSelectGroup-selectSingleWrapper"]',
   journalItem: '[data-test-id^="leftControlHeadSelectGroup-"][data-test-id$="-listItemBox"]',
   studentMarker: '[data-test-id^="studentCellInfoComments-"]',
-  sidePage: '[data-test-id="undefined-sidePage"]',
-  optionWrap: '[data-test-id="undefined-switchTemplateContainer"]',
+  // страница /journal/my — список параллелей; карточки журналов появляются после раскрытия
+  classListSection: '[data-test-id^="journalListSection-"]',
+  sidePage: '[data-test-id="undefined-sidePage"]',  optionWrap: '[data-test-id="undefined-switchTemplateContainer"]',
   footerPrimary: '[data-test-id="undefined-footerSidePage-actionBarPrimaryButton"]',
   footerSecondary: '[data-test-id="undefined-footerSidePage-actionBarSecondaryButton"]',
 };
@@ -179,8 +180,18 @@ async function collectJournals(page) {
   await page.goto(CFG.startUrl, { timeout: CFG.navTimeoutMs });
   await dismissCookie(page);
 
+  // Страница /journal/my — это СПИСОК ПАРАЛЛЕЛЕЙ: ссылки на журналы появляются только
+  // после раскрытия параллели (проверено живым прогоном). Раскрываем первую — она есть
+  // у любого учителя; карточки журналов — ссылки /journal/my/<ID>.
   const firstLink = page.locator('a[href*="study-process/journal/my/"]').first();
-  await firstLink.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
+  try {
+    await firstLink.waitFor({ state: 'visible', timeout: 8000 });
+  } catch {
+    const par = page.locator(SEL.classListSection).first();
+    await par.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
+    await par.click();
+    await firstLink.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
+  }
   await firstLink.click();
   await page.waitForSelector(SEL.journalSelect, { timeout: CFG.navTimeoutMs });
 
@@ -258,15 +269,20 @@ async function openStudentCard(page, student) {
   return 'assess';
 }
 
-// Панель может открыться в режиме просмотра (уже оценено) — перевести в редактирование
+// Панель может открыться в режиме просмотра (уже оценено) — перевести в редактирование.
+// При «Повторно оценить…» панель сразу в режиме редактирования, но содержимое
+// дорендеряется с задержкой: сначала коротко ждём радио, и только если их нет —
+// это режим просмотра (тогда переводит первичная кнопка).
 async function ensureEditMode(page) {
   const side = page.locator(SEL.sidePage);
   await side.waitFor({ state: 'visible', timeout: CFG.actionTimeoutMs });
   const radios = side.locator('input[type="radio"]');
-  if (await radios.count() === 0) {
+  try {
+    await radios.first().waitFor({ state: 'attached', timeout: 5000 });
+  } catch {
     await side.locator(SEL.footerPrimary).waitFor({ state: 'visible', timeout: 5000 });
     await side.locator(SEL.footerPrimary).click();
-    await radios.first().waitFor({ state: 'attached', timeout: 5000 });
+    await radios.first().waitFor({ state: 'attached', timeout: CFG.actionTimeoutMs });
   }
 }
 
@@ -399,6 +415,7 @@ async function runAll(page, done) {
     await page.waitForSelector(SEL.studentMarker, { timeout: CFG.navTimeoutMs });
 
     let students = await collectStudents(page);
+    const totalCollected = students.length; // вся таблица — чтобы видно было, не прячет ли её страница
 
     if (ONLY_JOURNAL && ONLY_STUDENT) {
       students = matchStudents(students, ONLY_STUDENT);
@@ -410,7 +427,7 @@ async function runAll(page, done) {
         continue;
       }
     }
-    log({ journalId: j.id, journalName: j.name, event: 'students_found', count: students.length });
+    log({ journalId: j.id, journalName: j.name, event: 'students_found', count: students.length, all: totalCollected });
 
     for (const s of students) {
       await processStudent(page, j, s, done);
