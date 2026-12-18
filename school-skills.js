@@ -104,7 +104,9 @@ function errlog(msg) {
 // Возобновление: пары (журнал|ученик), уже доведённые до финала.
 // 'dry_run' — финал только в dry-режиме: репетиция не должна «отравлять»
 // возобновление боевого прогона (боевой прогон после --dry-run обязан работать).
-const FINAL = new Set(['saved', 'already_done', 'dry_run', 'no_button', 'skipped_done']);
+// 'save_disabled' — по смыслу это уже_done: «Сохранить» неактивна, значит серверное
+// состояние уже равно целевому (после проверки в setAllTarget это надёжно).
+const FINAL = new Set(['saved', 'already_done', 'save_disabled', 'dry_run', 'no_button', 'skipped_done']);
 function loadDone(progressFile, isDryRun) {
   const done = new Set();
   if (!fs.existsSync(progressFile)) return done;
@@ -305,29 +307,71 @@ async function readPanelState(page) {
   }, { sel: SEL.sidePage, groupSize: GROUP_SIZE, targetIdx: OPTS.indexOf(TARGET_ANSWER) });
 }
 
+// Значения в панели могут дорендериваться с задержкой: перечитываем, пока
+// показания двух подряд чтений не совпадут (до ~2 с). Иначе уже_done/plan
+// принимаются по «незрелому» состоянию (в бою это давало пустые прогоны кликов).
+async function readPanelStateSettled(page) {
+  let st = await readPanelState(page);
+  for (let i = 0; i < 6; i++) {
+    await page.waitForTimeout(300);
+    const st2 = await readPanelState(page);
+    if (st2.groups === st.groups && st2.targetChecked === st.targetChecked) return st2;
+    st = st2;
+  }
+  return st;
+}
+
 // Выставить целевой ответ во всех группах.
 // ВАЖНО: сам input[type=radio] кликнуть нельзя — он перекрыт span'ом
 // ("intercepts pointer events"), кликаем по обёртке варианта.
+// Клик по НЕ перерисованной панели может «не прижиться» (наблюдалось в бою):
+// поэтому после прохода проверяем состояние radio прямо в DOM и досжимаем
+// пропущенные группы один раз; если и не помогло — поднимаем ошибку вслух.
 async function setAllTarget(page) {
-  const wraps = page.locator(SEL.sidePage).locator(SEL.optionWrap);
-  const n = await wraps.count();
-  const groups = groupCount(n);
   const idx = OPTS.indexOf(TARGET_ANSWER);
-  for (let g = 0; g < groups; g++) {
-    await wraps.nth(g * GROUP_SIZE + idx).click({ timeout: CFG.actionTimeoutMs });
+  const wraps = () => page.locator(SEL.sidePage).locator(SEL.optionWrap);
+  const groups = groupCount(await wraps().count());
+  const clickGroup = async (g) => {
+    await wraps().nth(g * GROUP_SIZE + idx).click({ timeout: CFG.actionTimeoutMs });
     await page.waitForTimeout(CFG.slowMoMs);
+  };
+  const isChecked = async (g) =>
+    wraps().nth(g * GROUP_SIZE + idx).evaluate((el) => {
+      const i = el.querySelector('input[type=radio]');
+      return !!(i && i.checked);
+    }).catch(() => false);
+  for (let g = 0; g < groups; g++) await clickGroup(g);
+  let missed = 0;
+  for (let g = 0; g < groups; g++) if (!(await isChecked(g))) missed++;
+  if (missed) {
+    errlog(`выбор не применился в ${missed} группах — переклёвываю`);
+    for (let g = 0; g < groups; g++) if (!(await isChecked(g))) await clickGroup(g);
+    missed = 0;
+    for (let g = 0; g < groups; g++) if (!(await isChecked(g))) missed++;
+    if (missed) throw new Error(`выбор не применился в ${missed} группах — панель не обновилась`);
   }
   return groups;
 }
 
+// Панель оценки могла закрыться с задержкой (сервер перерисовывает её после
+// сохранения). К следующему ученику идём только когда панели реально нет в DOM:
+// её слои (Popper/tooltip) перехватывают клики по таблице.
+async function waitPanelClosed(page) {
+  await page.locator(SEL.sidePage).first().waitFor({ state: 'detached', timeout: CFG.actionTimeoutMs }).catch(() => {});
+}
+
 async function savePanel(page) {
-  const save = page.locator(SEL.sidePage).locator('button:has-text("Сохранить")');
+  const side = page.locator(SEL.sidePage);
+  const save = side.locator('button:has-text("Сохранить")');
   await save.waitFor({ state: 'visible', timeout: 5000 });
   if (await save.isDisabled()) return false;   // нечего сохранять (изменений нет)
   await save.click();
-  const close = page.locator(SEL.sidePage).locator(SEL.footerSecondary);
-  await close.waitFor({ state: 'visible', timeout: 8000 });
+  // Ждём ОТВЕТ СЕРВЕРА: в режиме редактирования кнопки «Закрыть» нет — она появляется
+  // только на перечерисованной после сохранения панели. Ждём сколько нужно.
+  const close = side.locator(SEL.footerSecondary);
+  await close.waitFor({ state: 'visible', timeout: CFG.actionTimeoutMs });
   await close.click();                        // «Закрыть»
+  await waitPanelClosed(page);                // и только потом — к следующему ученику
   return true;
 }
 
@@ -347,6 +391,7 @@ async function cancelPanel(page) {
   if (gotDialog) await leave.first().click().catch(() => {});
   const close = side.locator(SEL.footerSecondary);
   if (await close.count() && await close.isVisible().catch(() => false)) await close.click().catch(() => {});
+  await waitPanelClosed(page);
 }
 
 async function processStudent(page, journal, student, done) {
@@ -357,11 +402,17 @@ async function processStudent(page, journal, student, done) {
 
   log(Object.assign({ event: 'start' }, base));
   try {
+    // Страж: перед началом работы над учеником панели оценки быть не должно —
+    // её слои перехватывают клики по таблице (наблюдалось в бою).
+    if (await page.locator(SEL.sidePage).isVisible().catch(() => false)) {
+      errlog('панель оценки осталась открытой перед учеником ' + student.name + ' — закрываю');
+      await cancelPanel(page).catch(() => {});
+    }
     const kind = await openStudentCard(page, student);
     if (kind === 'no_button') { log(Object.assign({ event: 'no_button' }, base)); return; }
 
     await ensureEditMode(page);
-    const st = await readPanelState(page);
+    const st = await readPanelStateSettled(page);
 
     if (st.groups > 0 && st.targetChecked === st.groups) {
       await cancelPanel(page);
@@ -379,6 +430,7 @@ async function processStudent(page, journal, student, done) {
     }
 
     const saved = await savePanel(page);
+    if (!saved) await cancelPanel(page);  // панель не сохранили (изменений нет) — закрыть её всё равно надо
     await closeCard(page, student);
     log(Object.assign({ event: saved ? 'saved' : 'save_disabled', groups }, base));
   } catch (e) {
