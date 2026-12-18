@@ -76,6 +76,8 @@ const SEL = {
   // страница /journal/my — список параллелей; карточки журналов появляются после раскрытия
   classListSection: '[data-test-id^="journalListSection-"]',
   sidePage: '[data-test-id="undefined-sidePage"]',  optionWrap: '[data-test-id="undefined-switchTemplateContainer"]',
+  // диалог «Выход без сохранения» — появляется при «Отмена», если в панели были изменения
+  confirmLeave: '[data-test-id="undefined-actionBarDialog-actionBarPrimaryButton"]', // «Выйти без сохранения»
   footerPrimary: '[data-test-id="undefined-footerSidePage-actionBarPrimaryButton"]',
   footerSecondary: '[data-test-id="undefined-footerSidePage-actionBarSecondaryButton"]',
 };
@@ -333,6 +335,16 @@ async function cancelPanel(page) {
   const side = page.locator(SEL.sidePage);
   const cancel = side.locator('button:has-text("Отмена")');
   if (await cancel.count()) await cancel.click().catch(() => {});
+  // Если в панели были изменения, «Отмена» вызывает диалог «Выход без сохранения»
+  // (проверено на живой странице) — его надо подтвердить, иначе он блокирует все
+  // клики дальше. Без изменений панель закрывается сразу и диалога нет: гонка
+  // «диалог виден» против «панель закрылась» выбирает нужное без лишнего ожидания.
+  const leave = page.locator(SEL.confirmLeave);
+  const gotDialog = await Promise.race([
+    leave.first().waitFor({ state: 'visible', timeout: 2500 }).then(() => true),
+    side.waitFor({ state: 'detached', timeout: 2500 }).then(() => false),
+  ]).catch(() => false);
+  if (gotDialog) await leave.first().click().catch(() => {});
   const close = side.locator(SEL.footerSecondary);
   if (await close.count() && await close.isVisible().catch(() => false)) await close.click().catch(() => {});
 }
