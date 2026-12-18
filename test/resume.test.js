@@ -41,10 +41,10 @@ test('dry-режим: dry_run — финал', () => {
   assert.ok(done.has('j2|s2'), 'в dry-режиме dry_run должен быть финалом');
 });
 
-test('save_disabled — финал (нечего сохранять = уже как надо, см. уже_done)', () => {
+test('save_disabled — НЕ финал: кнопка могла быть неактивна из-за непринятого форма-изменения (Осянина в бою); такого ученика перечитываем каждый прогон', () => {
   const f = tempProgress([
     { event: 'save_disabled', journalId: 'j4', studentKey: 's4' },
   ]);
   const done = loadDone(f, false);
-  assert.ok(done.has('j4|s4'), 'save_disabled не должен заставлять перечитывать ученика каждый прогон');
+  assert.ok(!done.has('j4|s4'), 'save_disabled ненадёжен и не должен считать ученика сделанным');
 });

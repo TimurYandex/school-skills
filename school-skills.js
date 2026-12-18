@@ -104,9 +104,9 @@ function errlog(msg) {
 // Возобновление: пары (журнал|ученик), уже доведённые до финала.
 // 'dry_run' — финал только в dry-режиме: репетиция не должна «отравлять»
 // возобновление боевого прогона (боевой прогон после --dry-run обязан работать).
-// 'save_disabled' — по смыслу это уже_done: «Сохранить» неактивна, значит серверное
-// состояние уже равно целевому (после проверки в setAllTarget это надёжно).
-const FINAL = new Set(['saved', 'already_done', 'save_disabled', 'dry_run', 'no_button', 'skipped_done']);
+// 'save_disabled' из FINAL убран: такой исход мог означать и «форма не приняла
+// выбор» (Осянина в бою), поэтому этих учеников следующий прогон перечитывает.
+const FINAL = new Set(['saved', 'already_done', 'dry_run', 'no_button', 'skipped_done']);
 function loadDone(progressFile, isDryRun) {
   const done = new Set();
   if (!fs.existsSync(progressFile)) return done;
@@ -307,13 +307,14 @@ async function readPanelState(page) {
   }, { sel: SEL.sidePage, groupSize: GROUP_SIZE, targetIdx: OPTS.indexOf(TARGET_ANSWER) });
 }
 
-// Значения в панели могут дорендериваться с задержкой: перечитываем, пока
-// показания двух подряд чтений не совпадут (до ~2 с). Иначе уже_done/plan
-// принимаются по «незрелому» состоянию (в бою это давало пустые прогоны кликов).
+// Значения в панели (в т.ч. предзаполнение сохранённого) дорендериваются с
+// задержкой: перечитываем, пока показания двух ПОДРЯД чтений не совпадут
+// (интервал 700 мс — короткое окно давало чтение «недозрелой» предзаполненной
+// панели, и уже оценённые ученики казались неоценёнными).
 async function readPanelStateSettled(page) {
   let st = await readPanelState(page);
-  for (let i = 0; i < 6; i++) {
-    await page.waitForTimeout(300);
+  for (let i = 0; i < 8; i++) {
+    await page.waitForTimeout(700);
     const st2 = await readPanelState(page);
     if (st2.groups === st.groups && st2.targetChecked === st.targetChecked) return st2;
     st = st2;
@@ -360,11 +361,20 @@ async function waitPanelClosed(page) {
   await page.locator(SEL.sidePage).first().waitFor({ state: 'detached', timeout: CFG.actionTimeoutMs }).catch(() => {});
 }
 
+// Сохранить панель. Настоящий признак, что форма ПРИНЯЛА выбор, — активность
+// кнопки «Сохранить» (отмеченные radio в DOM не гарантируют этого: в бою у части
+// учеников radio были отмечены, кнопка не активировалась, и ничего не сохранилось).
+// Поэтому ждём активации кнопки; если за отведённое время она так и не активна —
+// возвращаем false, вызывающий перепроверит ученика целиком.
 async function savePanel(page) {
   const side = page.locator(SEL.sidePage);
   const save = side.locator('button:has-text("Сохранить")');
   await save.waitFor({ state: 'visible', timeout: 5000 });
-  if (await save.isDisabled()) return false;   // нечего сохранять (изменений нет)
+  const t0 = Date.now();
+  while (await save.isDisabled().catch(() => true)) {
+    if (Date.now() - t0 > CFG.actionTimeoutMs) return false; // форма не приняла изменения
+    await page.waitForTimeout(300);
+  }
   await save.click();
   // Ждём ОТВЕТ СЕРВЕРА: в режиме редактирования кнопки «Закрыть» нет — она появляется
   // только на перечерисованной после сохранения панели. Ждём сколько нужно.
@@ -421,7 +431,7 @@ async function processStudent(page, journal, student, done) {
       return;
     }
 
-    const groups = await setAllTarget(page);
+    let groups = await setAllTarget(page);
     if (DRY_RUN) {
       await cancelPanel(page);
       await closeCard(page, student);
@@ -429,10 +439,31 @@ async function processStudent(page, journal, student, done) {
       return;
     }
 
-    const saved = await savePanel(page);
-    if (!saved) await cancelPanel(page);  // панель не сохранили (изменений нет) — закрыть её всё равно надо
+    let saved = await savePanel(page);
+    if (!saved) {
+      // Кнопка не активировалась при выставленных ответах — панель, скорее всего,
+      // «не живая» (React не принял клики). Один полный ре-цикл: закрыть всё и
+      // открыть карточку заново, выставить и сохранить ещё раз.
+      errlog('«Сохранить» не активировалась у ' + student.name + ' — перепроверяю карточку заново');
+      await cancelPanel(page).catch(() => {});
+      await closeCard(page, student);
+      await page.waitForTimeout(1000);
+      const kind2 = await openStudentCard(page, student);
+      if (kind2 === 'no_button') { log(Object.assign({ event: 'no_button' }, base)); return; }
+      await ensureEditMode(page);
+      const st2 = await readPanelStateSettled(page);
+      if (st2.groups > 0 && st2.targetChecked === st2.groups) {
+        await cancelPanel(page);
+        await closeCard(page, student);
+        log(Object.assign({ event: 'already_done', groups: st2.groups }, base));
+        return;
+      }
+      groups = await setAllTarget(page);
+      saved = await savePanel(page);
+      if (!saved) throw new Error('«Сохранить» не активировалась дважды — форма не приняла выбор (ученик будет повторён в следующем прогоне)');
+    }
     await closeCard(page, student);
-    log(Object.assign({ event: saved ? 'saved' : 'save_disabled', groups }, base));
+    log(Object.assign({ event: 'saved', groups }, base));
   } catch (e) {
     const f = await shot(page, `err_${journal.id}_${student.name}`);
     errlog(`ученик ${student.name} (журнал ${journal.name}): ${e.message}${f ? ' | скрин: ' + f : ''}`);
