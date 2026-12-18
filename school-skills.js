@@ -17,7 +17,7 @@
  *   node school-skills.js --dry-run                         # пройти всё, НЕ сохраняя
  *   node school-skills.js --journal "Информатика 9-Г 1гр"   # только этот журнал (подстрока)
  *   node school-skills.js --journal 12964155                # журнал по ID
- *   node school-skills.js --journal "…" --student "Илюшик Ольга"  # только этот ученик
+ *   node school-skills.js --journal "…" --student "Соколова Анна"  # только этот ученик
  *   При несовпадении журнала или ученика — ничего не делается (exit 0, в логе причина).
  *
  * Профиль браузера: в school-config.json должен быть УКАЗАН ОТДЕЛЬНЫЙ каталог

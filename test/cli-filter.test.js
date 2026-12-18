@@ -28,12 +28,12 @@ test('matchJournals: нет совпадения — пустой массив',
 });
 
 test('matchStudents: точное совпадение с нормализацией пробелов', () => {
-  const students = [{ id: '1', name: 'Илюшик Ольга' }, { id: '2', name: 'Петров Иван' }];
-  assert.deepEqual(matchStudents(students, '  Илюшик   Ольга  '), [students[0]]);
+  const students = [{ id: '1', name: 'Соколова Анна' }, { id: '2', name: 'Петров Иван' }];
+  assert.deepEqual(matchStudents(students, '  Соколова   Анна  '), [students[0]]);
 });
 
 test('matchStudents: несовпадение — пустой массив', () => {
-  const students = [{ id: '1', name: 'Илюшик Ольга' }];
-  assert.deepEqual(matchStudents(students, 'Илюшик'), []); // подстрока не считается
+  const students = [{ id: '1', name: 'Соколова Анна' }];
+  assert.deepEqual(matchStudents(students, 'Соколова'), []); // подстрока не считается
   assert.deepEqual(matchStudents(students, 'Иванов Пётр'), []);
 });
