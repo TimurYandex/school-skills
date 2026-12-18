@@ -131,6 +131,11 @@ async function dismissCookie(page) {
   } catch { /* не критично */ }
 }
 
+// Активная панель оценки = ВИДИМЫЙ sidePage. После закрытия в DOM может оставаться
+// скрытая копия панели предыдущего ученика (перерисовка сервера) — из неё нельзя
+// читать состояние и в неё нельзя кликать: это рождало ложные 'already_done'.
+function sidePanel(page) { return page.locator(SEL.sidePage + ':visible'); }
+
 async function cardOpen(page) {
   return page.evaluate(() => /Информация об учащемся/.test(document.body.innerText));
 }
@@ -278,7 +283,7 @@ async function openStudentCard(page, student) {
 // дорендеряется с задержкой: сначала коротко ждём радио, и только если их нет —
 // это режим просмотра (тогда переводит первичная кнопка).
 async function ensureEditMode(page) {
-  const side = page.locator(SEL.sidePage);
+  const side = sidePanel(page);
   await side.waitFor({ state: 'visible', timeout: CFG.actionTimeoutMs });
   const radios = side.locator('input[type="radio"]');
   try {
@@ -290,10 +295,10 @@ async function ensureEditMode(page) {
   }
 }
 
-// Сколько групп в панели и в скольких уже стоит целевой ответ
+// Сколько групп в ВИДИМОЙ панели и в скольких уже стоит целевой ответ.
 async function readPanelState(page) {
   return page.evaluate(({ sel, groupSize, targetIdx }) => {
-    const side = document.querySelector(sel);
+    const side = [...document.querySelectorAll(sel)].find((el) => el.offsetWidth || el.offsetHeight) || null;
     if (!side) return { groups: 0, targetChecked: 0 };
     const wraps = [...side.querySelectorAll('[data-test-id="undefined-switchTemplateContainer"]')];
     const groups = Math.floor(wraps.length / groupSize);
@@ -330,7 +335,7 @@ async function readPanelStateSettled(page) {
 // пропущенные группы один раз; если и не помогло — поднимаем ошибку вслух.
 async function setAllTarget(page) {
   const idx = OPTS.indexOf(TARGET_ANSWER);
-  const wraps = () => page.locator(SEL.sidePage).locator(SEL.optionWrap);
+  const wraps = () => sidePanel(page).locator(SEL.optionWrap);
   const groups = groupCount(await wraps().count());
   const clickGroup = async (g) => {
     await wraps().nth(g * GROUP_SIZE + idx).click({ timeout: CFG.actionTimeoutMs });
@@ -358,7 +363,7 @@ async function setAllTarget(page) {
 // сохранения). К следующему ученику идём только когда панели реально нет в DOM:
 // её слои (Popper/tooltip) перехватывают клики по таблице.
 async function waitPanelClosed(page) {
-  await page.locator(SEL.sidePage).first().waitFor({ state: 'detached', timeout: CFG.actionTimeoutMs }).catch(() => {});
+  await sidePanel(page).first().waitFor({ state: 'detached', timeout: CFG.actionTimeoutMs }).catch(() => {});
 }
 
 // Сохранить панель. Настоящий признак, что форма ПРИНЯЛА выбор, — активность
@@ -367,7 +372,7 @@ async function waitPanelClosed(page) {
 // Поэтому ждём активации кнопки; если за отведённое время она так и не активна —
 // возвращаем false, вызывающий перепроверит ученика целиком.
 async function savePanel(page) {
-  const side = page.locator(SEL.sidePage);
+  const side = sidePanel(page);
   const save = side.locator('button:has-text("Сохранить")');
   await save.waitFor({ state: 'visible', timeout: 5000 });
   const t0 = Date.now();
@@ -386,7 +391,7 @@ async function savePanel(page) {
 }
 
 async function cancelPanel(page) {
-  const side = page.locator(SEL.sidePage);
+  const side = sidePanel(page);
   const cancel = side.locator('button:has-text("Отмена")');
   if (await cancel.count()) await cancel.click().catch(() => {});
   // Если в панели были изменения, «Отмена» вызывает диалог «Выход без сохранения»
@@ -414,7 +419,7 @@ async function processStudent(page, journal, student, done) {
   try {
     // Страж: перед началом работы над учеником панели оценки быть не должно —
     // её слои перехватывают клики по таблице (наблюдалось в бою).
-    if (await page.locator(SEL.sidePage).isVisible().catch(() => false)) {
+    if (await sidePanel(page).first().isVisible().catch(() => false)) {
       errlog('панель оценки осталась открытой перед учеником ' + student.name + ' — закрываю');
       await cancelPanel(page).catch(() => {});
     }
