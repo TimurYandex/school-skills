@@ -599,6 +599,31 @@ function matchStudents(students, name) {
   return students.filter((s) => norm(s.name) === want);              // только точное совпадение имени
 }
 
+// ---------------------------------------------------------------- загрузка страницы журнала
+// Пустой журнал (в классе нет учеников) раньше вешал прогон: ожидание маркера
+// ученика не истекало никогда, а таймаут уносил весь прогон в fatal. Решение
+// принимает чистая функция (тестируется без браузера):
+//   маркер есть                -> 'ok'    — обычный путь;
+//   маркера нет, страница загружена -> 'empty' — пустой класс: журнал считается завершённым;
+//   маркера нет и страницы нет -> 'broken' — настоящий сбой, должен быть громким.
+// «Страница загружена» доказываем выпадающим списком журналов: он есть на любой
+// загруженной странице журнала (тем же признаком пользуемся в collectJournals).
+function journalLoadOutcome(markerSeen, pageLoaded) {
+  if (markerSeen) return 'ok';
+  return pageLoaded ? 'empty' : 'broken';
+}
+
+// Ждёт таблицу учеников ONE пробом (CFG.actionTimeoutMs, не navTimeoutMs); ошибка
+// не бросается — результат решает вызывающий вместе с journalLoadOutcome.
+async function waitForStudentMarker(page) {
+  try {
+    await page.waitForSelector(SEL.studentMarker, { timeout: CFG.actionTimeoutMs });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------- основная часть
 // Вынесена в функцию, чтобы ранний выход закрывал браузер (return, а не process.exit).
 async function runAll(page, done) {
@@ -619,7 +644,27 @@ async function runAll(page, done) {
     log({ journalId: j.id, journalName: j.name, event: 'journal_start' });
     await page.goto(`${CFG.startUrl}/${j.id}`, { timeout: CFG.navTimeoutMs });
     await dismissCookie(page);
-    await page.waitForSelector(SEL.studentMarker, { timeout: CFG.navTimeoutMs });
+    let markerSeen = await waitForStudentMarker(page);
+    if (!markerSeen) {
+      // Пустой класс или просто очень медленная машина? Сначала докажем, что страница
+      // журнала вообще загрузилась: любая загруженная страница журнала содержит
+      // выпадающий список журналов (тем же признаком мы пользуемся в collectJournals).
+      const pageLoaded = await page.locator(SEL.journalSelect).first().isVisible().catch(() => false);
+      if (pageLoaded) {
+        markerSeen = await waitForStudentMarker(page); // второй проб — защита от медленных машин
+      }
+      const outcome = journalLoadOutcome(markerSeen, pageLoaded);
+      if (outcome === 'empty') {
+        log({ journalId: j.id, journalName: j.name, event: 'journal_empty' });
+        errlog('Журнал "' + j.name + '" (' + j.id + ') не содержит учеников — считаем завершённым, переходим к следующему.');
+        log({ journalId: j.id, journalName: j.name, event: 'journal_done' });
+        continue;
+      }
+      if (outcome === 'broken') {
+        // Страница не загрузилась — это настоящий сбой, тихо пропускать нельзя.
+        throw new Error('страница журнала "' + j.name + '" (' + j.id + ') не загрузилась: нет ни таблицы учеников, ни списка журналов');
+      }
+    }
 
     let students = await collectStudents(page);
     const totalCollected = students.length; // вся таблица — чтобы видно было, не прячет ли её страница
@@ -708,5 +753,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile, journalLoadOutcome };
 if (require.main === module) main();
