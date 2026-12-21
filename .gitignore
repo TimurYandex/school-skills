@@ -3,4 +3,6 @@ progress.jsonl
 errors.log
 screenshots/
 chrome-automation-profile/
+my-journals.txt
+progress-archive-*.jsonl
 

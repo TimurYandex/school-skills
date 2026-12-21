@@ -100,8 +100,173 @@ function progressArchiveName(now) {
 
 module.exports = { parseEventLine, initialUiState, runUiReducer, journalFilterText, progressArchiveName };
 
-// HTTP-слой, запуск прогонов и SSE добавляются следующим шагом; прямое выполнение
-// файла пока только сообщает, что сервера ещё нет.
+// ------------------------------------------------------------------ HTTP-слой
+// Тонкая обвязка над ядром выше: приём запросов, запуск движка дочерним
+// процессом с существующими флагами, трансляция его stdout на страницу (SSE).
+// Вся логика решений остаётся в чистых функциях (test/gui-core.test.js).
 if (require.main === module) {
-  console.log('gui-server: HTTP-слой появится следующим шагом (сейчас существует только чистое ядро).');
+  const http = require('http');
+  const fs = require('fs');
+  const path = require('path');
+  const { spawn } = require('child_process');
+
+  const ROOT = __dirname;
+  const ENGINE = path.join(ROOT, 'school-skills.js');
+  const JOURNAL_FILE = path.join(ROOT, 'my-journals.txt');
+  const PROGRESS_FILE = path.join(ROOT, 'progress.jsonl');
+
+  // Состояние гонки «идёт прогон» — в замыкании сервера; повторный запуск
+  // запрещён до run_end (страница и так шлёт одну кнопку, но защитимся).
+  let uiState = initialUiState();
+  let runChild = null;
+  const sseClients = new Set();
+
+  function broadcast() {
+    const payload = 'data: ' + JSON.stringify(uiState) + '\n\n';
+    for (const res of sseClients) { res.write(payload); }
+  }
+
+  function applyEvent(ev) {
+    if (!ev) return;
+    uiState = runUiReducer(uiState, ev);
+    broadcast();
+  }
+
+  function sendJson(res, code, obj) {
+    const body = JSON.stringify(obj);
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(body);
+  }
+
+  // Тело запроса разбираем вручную (JSON), без фреймворков.
+  function readBody(req) {
+    return new Promise((resolve) => {
+      let buf = '';
+      req.on('data', (c) => { buf += c; if (buf.length > 1e6) req.destroy(); });
+      req.on('end', () => { try { resolve(JSON.parse(buf || '{}')); } catch { resolve(null); } });
+      req.on('error', () => resolve(null));
+    });
+  }
+
+  // Один вызов движка с собором stdout/stderr в строки.
+  function runEngine(args) {
+    return new Promise((resolve) => {
+      const child = spawn(process.execPath, [ENGINE].concat(args), { cwd: ROOT });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => { out += c; });
+      child.stderr.on('data', (c) => { err += c; });
+      child.on('error', (e) => resolve({ code: 1, out, err: err + e.message }));
+      child.on('close', (code) => resolve({ code, out, err }));
+    });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = (req.url || '/').split('?')[0];
+
+    if (req.method === 'GET' && url === '/') {
+      const page = path.join(ROOT, 'public', 'index.html');
+      if (fs.existsSync(page)) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(fs.readFileSync(page));
+      } else {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('gui-server работает; страница public/index.html появится следующим шагом.');
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && url === '/api/journals') {
+      const r = await runEngine(['--list-journals']);
+      if (r.code === 0) {
+        try { sendJson(res, 200, JSON.parse(r.out.trim())); }
+        catch { sendJson(res, 500, { error: 'неожиданный вывод движка: ' + r.out.slice(0, 200) }); }
+      } else {
+        sendJson(res, 500, { error: r.err.trim() || 'движок завершился с кодом ' + r.code });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url === '/api/run') {
+      if (runChild) { sendJson(res, 409, { error: 'прогон уже идёт — дождитесь его окончания' }); return; }
+      const body = await readBody(req);
+      if (!body || (body.mode !== 'dry' && body.mode !== 'real') || !Array.isArray(body.journals) || body.journals.length === 0) {
+        sendJson(res, 400, { error: 'нужно {mode: "dry"|"real", journals: [имена]}' });
+        return;
+      }
+      fs.writeFileSync(JOURNAL_FILE, journalFilterText(body.journals), 'utf8');
+      const args = ['--journal-file', 'my-journals.txt'];
+      if (body.mode === 'dry') args.push('--dry-run');
+      applyEvent({ event: 'run_start', dryRun: body.mode === 'dry' });
+      runChild = spawn(process.execPath, [ENGINE].concat(args), { cwd: ROOT });
+      let buf = '';
+      runChild.stdout.on('data', (c) => {
+        buf += c;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          applyEvent(parseEventLine(buf.slice(0, i)));
+          buf = buf.slice(i + 1);
+        }
+      });
+      runChild.stderr.on('data', (c) => {
+        // служебные сообщения движка в stderr — на страницу текстом ошибки
+        applyEvent({ event: 'fatal', error: String(c) });
+      });
+      runChild.on('close', (code) => {
+        if (buf.trim()) applyEvent(parseEventLine(buf));
+        // если движок оборвался без run_end — гасим running сами, сервер обязан остаться живым
+        if (uiState.running) applyEvent({ event: 'run_end', code: code == null ? 1 : code });
+        runChild = null;
+      });
+      runChild.on('error', (e) => {
+        applyEvent({ event: 'fatal', error: 'не удалось запустить движок: ' + e.message });
+      });
+      sendJson(res, 200, { started: true, mode: body.mode });
+      return;
+    }
+
+    if (req.method === 'GET' && url === '/api/state') { sendJson(res, 200, uiState); return; }
+
+    if (req.method === 'GET' && url === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+      });
+      res.write('data: ' + JSON.stringify(uiState) + '\n\n');
+      sseClients.add(res);
+      req.on('close', () => { sseClients.delete(res); });
+      return;
+    }
+
+    if (req.method === 'POST' && url === '/api/forget') {
+      // «Забыть уже сделанное» = переименование журнала прогресса в архив (данные остаются).
+      if (fs.existsSync(PROGRESS_FILE)) {
+        fs.renameSync(PROGRESS_FILE, path.join(ROOT, progressArchiveName(new Date())));
+      }
+      sendJson(res, 200, { forgotten: true });
+      return;
+    }
+
+    if (req.method === 'POST' && url === '/api/exit') {
+      sendJson(res, 200, { bye: true });
+      setTimeout(() => process.exit(0), 100);
+      return;
+    }
+
+    sendJson(res, 404, { error: 'неизвестный запрос ' + url });
+  });
+
+  server.listen(0, '127.0.0.1', () => {
+    const addr = server.address();
+    const url = 'http://127.0.0.1:' + addr.port + '/';
+    console.log('gui-server: ' + url);
+    // открыть страницу в браузере учителя (стандартный способ для Windows)
+    spawn('cmd', ['/c', 'start', '', url], { cwd: ROOT, stdio: 'ignore' });
+  });
+
+  // heartbeat для SSE, чтобы посредники не обрывали молчаливое соединение
+  setInterval(() => {
+    for (const res of sseClients) { res.write(':hb\n\n'); }
+  }, 15000).unref();
 }
