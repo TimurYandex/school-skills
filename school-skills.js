@@ -21,6 +21,7 @@
  *   node school-skills.js --journal "…" --student "Соколова Анна"  # только этот ученик
  *   При несовпадении журнала или ученика — ничего не делается (exit 0, в логе причина).
  *   node school-skills.js --chrome-path                     # только напечатать найденный путь к Chrome
+ *   node school-skills.js --list-journals                   # только напечатать список журналов (JSON, для GUI)
  *
  * Профиль браузера: в school-config.json должен быть УКАЗАН ОТДЕЛЬНЫЙ каталог
  * (chrome-automation-profile в этой папке — путь можно писать относительно скрипта),
@@ -315,6 +316,12 @@ async function shot(page, tag) {
 function loginPageDetected(text) {
   const t = String(text == null ? '' : text);
   return /Войти/.test(t) && /Как получить доступ/.test(t);
+}
+
+// Чистый формат машинного списка журналов для GUI (режим --list-journals):
+// ровно JSON-массив {id, name}; посторонние поля вывода collectJournals не просачиваются.
+function formatJournalsJson(list) {
+  return JSON.stringify(list.map((j) => ({ id: j.id, name: j.name })));
 }
 
 // ---------------------------------------------------------------- сбор журналов
@@ -809,6 +816,37 @@ async function main() {
     errlog('Chrome не найден автоматически. Установите Google Chrome или укажите путь к chrome.exe в поле "chromePath" файла school-config.json.');
     process.exit(2);
   }
+  // Режим для GUI: машинно-читаемый список всех журналов учителя — ровно одна строка
+  // JSON в stdout (страница не знает ни про HTML, ни про селекторы). Тот же класс
+  // раннего режима, что --chrome-path; при истёкшей сессии collectJournals сам
+  // бросает понятную ошибку «МЭШ просит вход…».
+  if (argv.includes('--list-journals')) {
+    const chromeExe = findChrome({ chromePath: CFG.chromePath });
+    if (!chromeExe) {
+      errlog('Chrome не найден автоматически (проверены: chromePath из конфига, реестр Windows App Paths, стандартные каталоги). Установите Google Chrome.');
+      process.exit(2);
+    }
+    let ctx = null;
+    try {
+      ctx = await chromium.launchPersistentContext(USER_DATA_DIR, {
+        executablePath: chromeExe,
+        headless: false,
+        args: ['--profile-directory=' + CFG.profileDirectory],
+      });
+      const page = ctx.pages()[0] || (await ctx.newPage());
+      page.setDefaultTimeout(CFG.actionTimeoutMs);
+      page.setDefaultNavigationTimeout(CFG.navTimeoutMs);
+      const list = await collectJournals(page);
+      await ctx.close();
+      ctx = null;
+      console.log(formatJournalsJson(list));
+      process.exit(0);
+    } catch (e) {
+      if (ctx) await ctx.close().catch(() => {});
+      errlog('не удалось получить список журналов: ' + e.message);
+      process.exit(1);
+    }
+  }
   if (ONLY_STUDENT && !ONLY_JOURNAL) {
     errlog('--student имеет смысл только вместе с --journal');
     process.exit(2);
@@ -863,5 +901,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile, journalLoadOutcome, cardRetryDecision, loginPageDetected };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile, journalLoadOutcome, cardRetryDecision, loginPageDetected, formatJournalsJson };
 if (require.main === module) main();
