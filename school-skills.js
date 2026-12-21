@@ -19,10 +19,13 @@
  *   node school-skills.js --journal 12964155                # журнал по ID
  *   node school-skills.js --journal "…" --student "Соколова Анна"  # только этот ученик
  *   При несовпадении журнала или ученика — ничего не делается (exit 0, в логе причина).
+ *   node school-skills.js --chrome-path                     # только напечатать найденный путь к Chrome
  *
  * Профиль браузера: в school-config.json должен быть УКАЗАН ОТДЕЛЬНЫЙ каталог
- * (chrome-automation-profile в этой папке), а НЕ дефолтный "...Google\Chrome\User Data":
- * с Chrome 136 дефолтный профиль автоматизировать нельзя. Ваш обычный Chrome можно
+ * (chrome-automation-profile в этой папке — путь можно писать относительно скрипта),
+ * а НЕ дефолтный "...Google\Chrome\User Data":
+ * с Chrome 136 дефолтный профиль автоматизировать нельзя. Сам Chrome скрипт находит
+ * сам (config chromePath -> реестр -> стандартные пути). Ваш обычный Chrome можно
  * не закрывать. Первый вход в school.mos.ru — один раз: первый-вход-в-школу.bat.
  */
 
@@ -30,6 +33,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execSync } = require('child_process');
 const { chromium } = require('playwright');
 
 // ---------------------------------------------------------------- аргументы
@@ -80,6 +84,64 @@ function resolveUserDataDir(raw, configPath) {
 }
 // Реальный каталог профиля: из конфига (может быть относительным) -> абсолютный путь.
 const USER_DATA_DIR = resolveUserDataDir(CFG.userDataDir, CONFIG_PATH);
+
+// ---------------------------------------------------------------- поиск Chrome
+// channel:'chrome' знает только стандартные пути установки; реально Chrome стоит где
+// угодно (Program Files, Program Files (x86), профиль пользователя...). Ищем сами:
+// 1) chromePath из school-config.json (для экзотичных установок), 2) реестр Windows
+// (App Paths — туда пишет любой установщик), 3) стандартные каталоги.
+// Разбор вывода `reg query ... /ve`: значение — строка после REG_SZ.
+function parseRegQueryValue(stdout) {
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const m = line.match(/REG_SZ\s+(\S.*)/);
+    if (m) return m[1].trim();
+  }
+  return null;
+}
+
+// Чистая функция: все внешние зависимости инжектируются (exists/regQuery), чтобы
+// логику поиска можно было тестировать без реальной системы. Возвращает путь к
+// chrome.exe или null.
+function findChrome({ chromePath, platform, env, exists, regQuery } = {}) {
+  platform = platform || process.platform;
+  env = env || process.env;
+  exists = exists || ((p) => fs.existsSync(p));
+  regQuery = regQuery || ((hive) => {
+    try {
+      return execSync('reg query "' + hive + '" /ve', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      return '';
+    }
+  });
+
+  const explicit = String(chromePath == null ? '' : chromePath).trim();
+  if (explicit && exists(explicit)) return explicit;
+
+  if (platform === 'win32') {
+    const cands = [];
+    for (const hive of [
+      'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe',
+      'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe',
+    ]) {
+      const v = parseRegQueryValue(regQuery(hive));
+      if (v && exists(v)) cands.push(v);
+    }
+    for (const key of ['ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)']) {
+      if (env[key]) cands.push(path.win32.join(env[key], 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    }
+    if (env.LOCALAPPDATA) {
+      cands.push(path.win32.join(env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    }
+    for (const c of cands) if (exists(c)) return c;
+  } else if (platform === 'darwin') {
+    const cands = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
+    for (const c of cands) if (exists(c)) return c;
+  } else {
+    const cands = ['/opt/google/chrome/chrome', '/usr/bin/google-chrome', '/usr/bin/chromium-browser', '/usr/bin/chromium'];
+    for (const c of cands) if (exists(c)) return c;
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------- селекторы (проверены на живой странице)
 const SEL = {
@@ -552,6 +614,14 @@ async function runAll(page, done) {
 
 // ---------------------------------------------------------------- запуск
 async function main() {
+  // Режим для батников: напечатать найденный путь к Chrome (первый-вход-в-школу.bat
+  // запускает именно его). Один источник правды для скрипта и батника.
+  if (argv.includes('--chrome-path')) {
+    const c = findChrome({ chromePath: CFG.chromePath });
+    if (c) { console.log(c); process.exit(0); }
+    errlog('Chrome не найден автоматически. Установите Google Chrome или укажите путь к chrome.exe в поле "chromePath" файла school-config.json.');
+    process.exit(2);
+  }
   if (ONLY_STUDENT && !ONLY_JOURNAL) {
     errlog('--student имеет смысл только вместе с --journal');
     process.exit(2);
@@ -564,6 +634,11 @@ async function main() {
     errlog('userDataDir в school-config.json — дефолтный каталог Chrome ("User Data"). С Chrome 136 его автоматизировать нельзя: окно откроется, но управлять им не получится. Укажите в school-config.json отдельную папку (например, chrome-automation-profile в этой папке) и profileDirectory "Default"; первый вход в school.mos.ru — файл первый-вход-в-школу.bat.');
     process.exit(2);
   }
+  const chromeExe = findChrome({ chromePath: CFG.chromePath });
+  if (!chromeExe) {
+    errlog('Chrome не найден автоматически (проверены: chromePath из конфига, реестр Windows App Paths, Program Files, Program Files (x86), LocalAppData). Установите Google Chrome или укажите путь к chrome.exe в поле "chromePath" файла school-config.json.');
+    process.exit(2);
+  }
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const done = loadDone(PROGRESS, DRY_RUN);
@@ -574,7 +649,7 @@ async function main() {
   let exitCode = 0;
   try {
     ctx = await chromium.launchPersistentContext(USER_DATA_DIR, {
-      channel: 'chrome',
+      executablePath: chromeExe,
       headless: false,
       args: ['--profile-directory=' + CFG.profileDirectory],
     });
@@ -601,5 +676,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome };
 if (require.main === module) main();
