@@ -48,3 +48,12 @@ test('save_disabled — НЕ финал: кнопка могла быть неа
   const done = loadDone(f, false);
   assert.ok(!done.has('j4|s4'), 'save_disabled ненадёжен и не должен считать ученика сделанным');
 });
+
+test('no_button — НЕ финал (в обоих режимах): на медленной машине кнопка могла просто',
+  'не дождаться серверного ответа; ложный no_button не закрывает ученика навсегда', () => {
+  const f = tempProgress([
+    { event: 'no_button', journalId: 'j5', studentKey: 's5' },
+  ]);
+  assert.ok(!loadDone(f, false).has('j5|s5'), 'боевой: такого ученика перечитываем');
+  assert.ok(!loadDone(f, true).has('j5|s5'), 'dry: тоже перечитываем');
+});

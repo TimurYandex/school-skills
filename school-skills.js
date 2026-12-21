@@ -213,7 +213,11 @@ function errlog(msg) {
 // возобновление боевого прогона (боевой прогон после --dry-run обязан работать).
 // 'save_disabled' из FINAL убран: такой исход мог означать и «форма не приняла
 // выбор» (Осянина в бою), поэтому этих учеников следующий прогон перечитывает.
-const FINAL = new Set(['saved', 'already_done', 'dry_run', 'no_button', 'skipped_done']);
+// 'no_button' убран сюда же: на медленных машинах кнопка «Оценить/Повторно»
+// рисуется после серверного запроса и может не поспеть даже с нашими перепробами —
+// ложный no_button не должен навсегда «закрывать» ученика, следующий прогон
+// перечитает его (легитимный no_button перечитывается всегда — осознанная плата).
+const FINAL = new Set(['saved', 'already_done', 'dry_run', 'skipped_done']);
 function loadDone(progressFile, isDryRun) {
   const done = new Set();
   if (!fs.existsSync(progressFile)) return done;
@@ -267,10 +271,24 @@ function studentLocator(page, student) {
 
 // Закрыть карточку ученика. Escape карточку НЕ закрывает (проверено на живой странице);
 // работает повторный клик по тому же имени — он работает как тогглер.
+// Раньше здесь был сон 150 мс — на медленных машинах карточка не успевала закрыться,
+// и следующий клик уходил в старый UI. Теперь проверяем фактическое закрытие
+// (признак cardOpen пропадает) до ~3 с; не закрылась — предупреждаем в errors.log.
+async function waitCardClosed(page, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (!(await cardOpen(page).catch(() => false))) return true;
+    if (Date.now() > deadline) return false;
+    await page.waitForTimeout(300);
+  }
+}
+
 async function closeCard(page, student) {
-  if (!(await cardOpen(page).catch(() => false))) return;
+  if (!(await cardOpen(page).catch(() => false))) return true;
   await studentLocator(page, student).first().click({ timeout: 5000 }).catch(() => {});
-  await page.waitForTimeout(150);
+  const closed = await waitCardClosed(page, 3000);
+  if (!closed) errlog('карточка ученика "' + student.name + '" не закрылась после клика по имени — возможны сбои дальше');
+  return closed;
 }
 
 // Смерть страницы (закрыли вкладку / упал браузер) = немедленная остановка прогона:
@@ -360,29 +378,108 @@ async function collectStudents(page) {
 
 // ---------------------------------------------------------------- один ученик
 // Возвращает 'assess' | 'reassess' | 'no_button'
-async function openStudentCard(page, student) {
-  await studentLocator(page, student).first().click({ timeout: CFG.actionTimeoutMs });
+//
+// Раньше здесь жёстко ждали кнопку 8 секунд и сдавались. Кнопка «Оценить/Повторо
+// оценить учебные умения» рисуется только после серверного запроса статуса, поэтому
+// на медленных машинах и плохой сети она не успевала: «окно видно, а скрипт ждёт
+// весь таймаут». Теперь требуем и перепроверяем по стадиям; решение принимает
+// чистая cardRetryDecision (тестируется без браузера), DOM — лишь обвязка.
+function cardRetryDecision({ cardSeen, buttonFound, clickRetried, recycled }) {
+  if (buttonFound) return 'proceed';
+  if (!cardSeen) return clickRetried ? 'no_card' : 'reclick';
+  return recycled ? 'no_button' : 'recycle';
+}
 
-  // ВАЖНО: getByRole по умолчанию сопоставляет имя как ПОДСТРОКУ, поэтому
-  // «Оценить учебные умения» совпало бы и с «Повторно оценить учебные умения».
-  // Для неоценённого ученика текст ровно «Оценить учебные умения» -> exact: true.
-  const assess = page.getByRole('button', { name: 'Оценить учебные умения', exact: true });
-  const reassess = page.getByRole('button', { name: /Повторно оценить учебные умения/ });
+// Открылась ли сама карточка (текстовый признак «Информация об учащемся»,
+// это НЕ кнопка — кнопка домонтируется позже).
+async function waitCardOpen(page) {
+  const deadline = Date.now() + CFG.actionTimeoutMs;
+  for (;;) {
+    if (await cardOpen(page).catch(() => false)) return true;
+    if (Date.now() > deadline) return false;
+    await page.waitForTimeout(300);
+  }
+}
+
+async function firstVisible(locators) {
+  for (const l of locators) {
+    if (await l.first().isVisible().catch(() => false)) return l.first();
+  }
+  return null;
+}
+
+// Дождаться кнопки оценки в ОТКРЫТОЙ карточке и нажать её. Возвращает
+// 'assess' | 'reassess' | null (не бросает). Ждём CFG.actionTimeoutMs, НЕ 8 с:
+// это ожидание ответа сервера, а не анимации.
+// ВАЖНО: getByRole по умолчанию сопоставляет имя как ПОДСТРОКУ, поэтому
+// «Оценить учебные умения» совпало бы и с «Повторно оценить учебные умения».
+// Для неоценённого ученика текст ровно «Оценить учебные умения» -> exact: true.
+// Запасные ТЕКСТОВЫЕ локаторы не зависят от точного доступного имени — это случай
+// «кнопку вижу, а локатор её не находит» (наблюдалось в бою). «Повторно» проверяется
+// первым, чтобы не перепутать с «Оценить».
+async function findAssessButton(page) {
+  const assessRole = page.getByRole('button', { name: 'Оценить учебные умения', exact: true });
+  const reassessRole = page.getByRole('button', { name: /Повторно оценить учебные умения/ });
+  const reassessText = page.locator('button', { hasText: /повторно оценить учебные умения/i });
+  const assessText = page.locator('button', { hasText: /оценить учебные умения/i });
+  let seen = false;
   try {
     await Promise.race([
-      assess.waitFor({ state: 'visible', timeout: 8000 }),
-      reassess.waitFor({ state: 'visible', timeout: 8000 }),
+      reassessRole.first().waitFor({ state: 'visible', timeout: CFG.actionTimeoutMs }),
+      assessRole.first().waitFor({ state: 'visible', timeout: CFG.actionTimeoutMs }),
     ]);
-  } catch {
-    await closeCard(page, student);
-    return 'no_button';
+    seen = true;
+  } catch { /* ролевые кнопки не появились — пробуем текстовые */ }
+  if (!seen) {
+    try {
+      await Promise.race([
+        reassessText.first().waitFor({ state: 'visible', timeout: 3000 }),
+        assessText.first().waitFor({ state: 'visible', timeout: 3000 }),
+      ]);
+    } catch { return null; }
   }
-  if (await reassess.count() && await reassess.first().isVisible().catch(() => false)) {
-    await reassess.first().click();
-    return 'reassess';
+  const reassess = await firstVisible([reassessRole, reassessText]);
+  if (reassess) { await reassess.click(); return 'reassess'; }
+  const assess = await firstVisible([assessRole, assessText]);
+  if (assess) { await assess.click(); return 'assess'; }
+  return null;
+}
+
+async function openStudentCard(page, student) {
+  const name = studentLocator(page, student);
+  await name.first().click({ timeout: CFG.actionTimeoutMs });
+  let cardSeen = await waitCardOpen(page);
+  let kind = cardSeen ? await findAssessButton(page) : null;
+  let clickRetried = false, recycled = false;
+  for (;;) {
+    const step = cardRetryDecision({ cardSeen, buttonFound: kind !== null, clickRetried, recycled });
+    if (step === 'proceed') return kind;
+    if (step === 'no_card' || step === 'no_button') {
+      // no_button становится доказательным: скриншот + стадия в errors.log — чем
+      // именно он был («карточка не открылась» или «кнопка не дождались») видно только так.
+      const stage = step === 'no_card'
+        ? 'карточка не открылась после клика по имени'
+        : 'карточка открыта, но кнопки оценки нет (переклик и полный ре-цикл не помогли)';
+      const f = await shot(page, 'no_button_' + student.name);
+      errlog('ученик "' + student.name + '": ' + stage + (f ? ' | скрин: ' + f : ''));
+      if (cardSeen) await closeCard(page, student); // карточку за собой закрываем всегда
+      return 'no_button';
+    }
+    if (step === 'reclick') {
+      // Карточка могла схлопнуться сразу после открытия (скролл таблицы перед кликом,
+      // край строки) — кликаем имя ещё один раз.
+      clickRetried = true;
+      await name.first().click({ timeout: CFG.actionTimeoutMs }).catch(() => {});
+    } else if (step === 'recycle') {
+      // Полный ре-цикл: закрыть (с проверкой закрытия) и открыть заново — это заново
+      // запускает серверный запрос статуса, который не дождался в первый раз.
+      recycled = true;
+      await closeCard(page, student);
+      await name.first().click({ timeout: CFG.actionTimeoutMs }).catch(() => {});
+    }
+    cardSeen = await waitCardOpen(page);
+    kind = cardSeen ? await findAssessButton(page) : null;
   }
-  await assess.first().click();
-  return 'assess';
 }
 
 // Панель может открыться в режиме просмотра (уже оценено) — перевести в редактирование.
@@ -753,5 +850,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile, journalLoadOutcome };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile, journalLoadOutcome, cardRetryDecision };
 if (require.main === module) main();
