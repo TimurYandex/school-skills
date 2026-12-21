@@ -1,9 +1,8 @@
 @echo off
-rem Репетиция (ничего не сохраняется): все журналы, в имени которых есть "Труд".
-rem Chrome закрывать не нужно: у скрипта свой профиль (chrome-automation-profile).
-chcp 65001 >nul
+rem DRY RUN (nothing is saved): every journal whose name matches filter-trud.txt.
+rem Your own Chrome may stay open: the script uses its own profile (chrome-automation-profile).
 cd /d "%~dp0"
-node school-skills.js --dry-run --journal "Труд"
+node school-skills.js --dry-run --journal-file filter-trud.txt
 echo.
-echo Код выхода: %ERRORLEVEL%. Подробный лог: progress.jsonl, ошибки: errors.log.
+echo Exit code: %ERRORLEVEL%. Full log: progress.jsonl, errors: errors.log.
 pause

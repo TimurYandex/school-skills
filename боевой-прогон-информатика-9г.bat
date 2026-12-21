@@ -1,10 +1,9 @@
 @echo off
-rem БОЕВОЙ прогон (сохраняет оценки): только журнал "Информатика 9-Г 1гр", все ученики.
-rem Уже сделанные ученики будут пропущены (already_done/skipped_done).
-rem Chrome закрывать не нужно: у скрипта свой профиль (chrome-automation-profile).
-chcp 65001 >nul
+rem REAL RUN (grades are saved): only the journal matching filter-informatika-9g.txt.
+rem Students already done are skipped (already_done/skipped_done in progress.jsonl).
+rem Your own Chrome may stay open: the script uses its own profile (chrome-automation-profile).
 cd /d "%~dp0"
-node school-skills.js --journal "Информатика 9-Г 1гр"
+node school-skills.js --journal-file filter-informatika-9g.txt
 echo.
-echo Код выхода: %ERRORLEVEL%. Подробный лог: progress.jsonl, ошибки: errors.log.
+echo Exit code: %ERRORLEVEL%. Full log: progress.jsonl, errors: errors.log.
 pause

@@ -1,13 +1,12 @@
 @echo off
-rem Подготовка среды: установка зависимостей из package.json.
-rem Делать один раз перед тестами и первыми запусками (тестам нужен Node 21+, скрипту - 20+).
-chcp 65001 >nul
+rem Environment setup: installs dependencies from package.json.
+rem Run once before the first starts (tests need Node 21+, the script itself runs on Node 20+).
 cd /d "%~dp0"
 call npm install
 if errorlevel 1 (
-  echo Не удалось установить зависимости. Проверьте установку Node.js и доступ в сеть.
+  echo Failed to install dependencies. Check Node.js installation and network access.
   pause
   exit /b 1
 )
-echo Готово. Все тесты: npm test. Запуски: остальные батники или node school-skills.js ...
+echo Done. All tests: npm test. Runs: the other .bat files or node school-skills.js ...
 pause

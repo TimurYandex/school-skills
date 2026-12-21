@@ -1,8 +1,14 @@
 @echo off
-rem Однократная операция: вход в school.mos.ru в профиле, которым пользуется скрипт
-rem (chrome-automation-profile в этой папке). Делается один раз: вход запоминается.
-rem Откроется окно Chrome - войдите в нём под учителем, потом просто закройте это окно.
-chcp 65001 >nul
-start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --no-first-run --no-default-browser-check --user-data-dir="%~dp0chrome-automation-profile" --profile-directory=Default "https://school.mos.ru/teacher/study-process/journal/my"
-echo Открылось окно Chrome с профилем скрипта. Войдите в school.mos.ru и закройте это окно.
+rem One-time operation: sign in to school.mos.ru in the profile used by the script
+rem (chrome-automation-profile in this folder). Chrome finds its own location
+rem (the same search the script uses), opens a window - sign in there, then close it.
+cd /d "%~dp0"
+for /f "usebackq delims=" %%I in (`node school-skills.js --chrome-path`) do set "CHROME=%%I"
+if not defined CHROME (
+  echo Chrome was not found by the script. Install Google Chrome or set "chromePath" in school-config.json.
+  pause
+  exit /b 1
+)
+start "" "%CHROME%" --no-first-run --no-default-browser-check --user-data-dir="%~dp0chrome-automation-profile" --profile-directory=Default "https://school.mos.ru/teacher/study-process/journal/my"
+echo Chrome opened with the script's profile. Sign in to school.mos.ru, then close that window.
 pause

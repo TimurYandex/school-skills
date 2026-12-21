@@ -17,6 +17,7 @@
  *   node school-skills.js --dry-run                         # пройти всё, НЕ сохраняя
  *   node school-skills.js --journal "Информатика 9-Г 1гр"   # только этот журнал (подстрока)
  *   node school-skills.js --journal 12964155                # журнал по ID
+ *   node school-skills.js --journal-file filter-informatika.txt  # фильтр из UTF-8-файла (для .bat)
  *   node school-skills.js --journal "…" --student "Соколова Анна"  # только этот ученик
  *   При несовпадении журнала или ученика — ничего не делается (exit 0, в логе причина).
  *   node school-skills.js --chrome-path                     # только напечатать найденный путь к Chrome
@@ -47,7 +48,6 @@ function argVal(name) {
   return null;
 }
 const DRY_RUN = argv.includes('--dry-run');
-const ONLY_JOURNAL = argVal('--journal');   // имя (подстрока, регистронезависимо) или числовой ID
 const ONLY_STUDENT = argVal('--student');   // точное имя ученика внутри журнала
 const CONFIG_PATH = argVal('--config') || path.join(__dirname, 'school-config.json');
 
@@ -60,6 +60,38 @@ const ERRLOG = path.join(OUT_DIR, 'errors.log');
 const SHOTS = path.join(OUT_DIR, 'screenshots');
 
 const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+// Фильтр журналов: --journal "имя" (подстрока, регистронезависимо) или числовой ID,
+// либо --journal-file файл.txt — значение фильтра читается из UTF-8-файла. Файловый
+// вариант нужен для батников: .bat-файлы у нас чистый ASCII (парсер cmd читает их в
+// кодовой странице системы), а русские слова фильтра живут в UTF-8-файле, который
+// Node читает одинаково правильно на любой Windows. --journal имеет приоритет.
+// Разбор содержимого: BOM убираем, берём первую непустую строку (файл мог быть
+// открыт в Блокноте и испорчен переносом строки на конце).
+function parseJournalFilterFile(text) {
+  const lines = String(text == null ? '' : text)
+    .replace(/^\\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => norm(l))
+    .filter((l) => l);
+  return lines[0] || null;
+}
+function readJournalFilterFile() {
+  const raw = argVal('--journal-file');
+  if (!raw) return null;
+  const f = path.isAbsolute(raw) ? raw : path.resolve(__dirname, raw);
+  if (!fs.existsSync(f)) {
+    errlog('--journal-file: файл не найден: ' + f);
+    process.exit(2);
+  }
+  const val = parseJournalFilterFile(fs.readFileSync(f, 'utf8'));
+  if (!val) {
+    errlog('--journal-file: файл пуст (нет непустых строк): ' + f);
+    process.exit(2);
+  }
+  return val;
+}
+const ONLY_JOURNAL = argVal('--journal') || readJournalFilterFile();
 
 // С Chrome 136 флаги отладки (--remote-debugging-*) игнорируются в ДЕФОЛТНОМ каталоге
 // данных Chrome ("...\Google\Chrome\User Data") — браузер открывается, но скрипт им
@@ -676,5 +708,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile };
 if (require.main === module) main();
