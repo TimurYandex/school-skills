@@ -45,11 +45,14 @@ try {
     # --- 4) инструкция для учителя
     Copy-Item (Join-Path $root 'build\instruction.txt') (Join-Path $stage 'ИНСТРУКЦИЯ.txt')
 
-    # --- 5) архив
+    # --- 5) архив: наш zipit (Compress-Archive в Windows PowerShell не ставит
+    #     ZIP UTF-8-флаг имён — кириллические файлы у сторонних распаковщиков
+    #     превращаются в кракозябры)
     New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
     $zip = Join-Path $root "dist\school-auto-$version.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+    & $nodeExe (Join-Path $root 'build\zipit.js') $zip $stage
+    if ($LASTEXITCODE -ne 0) { throw "zipit завершился с кодом $LASTEXITCODE" }
 
     $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
     Write-Host "готово: $zip ($mb МБ)"

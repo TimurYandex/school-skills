@@ -6,3 +6,4 @@ chrome-automation-profile/
 my-journals.txt
 progress-archive-*.jsonl
 
+dist/

@@ -98,7 +98,21 @@ function progressArchiveName(now) {
     'T' + p(now.getHours()) + '-' + p(now.getMinutes()) + '-' + p(now.getSeconds()) + '.jsonl';
 }
 
-module.exports = { parseEventLine, initialUiState, runUiReducer, journalFilterText, progressArchiveName };
+// Разбор stdout режима --list-journals: берёт ПОСЛЕДНЮЮ непустую строку, которая
+// является JSON-массивом (collectJournals пишет в stdout и свои log()-строки —
+// они не должны ломать GUI). Ни одной строки-массива — null (вызовущий даст 500).
+function parseJournalsStdout(out) {
+  const lines = String(out || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const v = JSON.parse(lines[i]);
+      if (Array.isArray(v)) return v;
+    } catch {}
+  }
+  return null;
+}
+
+module.exports = { parseEventLine, initialUiState, runUiReducer, journalFilterText, progressArchiveName, parseJournalsStdout };
 
 // ------------------------------------------------------------------ HTTP-слой
 // Тонкая обвязка над ядром выше: приём запросов, запуск движка дочерним
@@ -110,7 +124,9 @@ if (require.main === module) {
   const path = require('path');
   const { spawn } = require('child_process');
 
-  const ROOT = __dirname;
+  const ROOT = process.env.SCHOOL_AUTO_HOME
+    ? path.resolve(process.env.SCHOOL_AUTO_HOME) // интеграционные тесты запускают сервер во временной папке
+    : __dirname;
   const ENGINE = path.join(ROOT, 'school-skills.js');
   const JOURNAL_FILE = path.join(ROOT, 'my-journals.txt');
   const PROGRESS_FILE = path.join(ROOT, 'progress.jsonl');
@@ -148,20 +164,26 @@ if (require.main === module) {
     });
   }
 
-  // Один вызов движка с собором stdout/stderr в строки.
-  function runEngine(args) {
+  // Один вызов движка с собором stdout/stderr в строки (с предохранителем:
+  // зависший Chrome не должен держать запрос вечно). 5 минут: холодный пуск
+  // Chrome + МЭШ в --list-journals реально занимает больше двух минут.
+  function runEngine(args, timeoutMs = 300000) {
     return new Promise((resolve) => {
       const child = spawn(process.execPath, [ENGINE].concat(args), { cwd: ROOT });
       let out = '';
       let err = '';
+      let done = false;
+      const finish = (code) => { if (!done) { done = true; clearTimeout(timer); resolve({ code, out, err }); } };
+      const timer = setTimeout(() => { err += (err ? '\n' : '') + 'движок не ответил за отведённое время (Chrome, вероятно, завис)'; child.kill(); finish(124); }, timeoutMs);
+      timer.unref();
       child.stdout.on('data', (c) => { out += c; });
       child.stderr.on('data', (c) => { err += c; });
-      child.on('error', (e) => resolve({ code: 1, out, err: err + e.message }));
-      child.on('close', (code) => resolve({ code, out, err }));
+      child.on('error', (e) => { err += e.message; finish(1); });
+      child.on('close', (code) => finish(code));
     });
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handle(req, res) {
     let url = (req.url || '/').split('?')[0].replace(/\/{2,}/g, '/');
 
     if (req.method === 'GET' && url === '/') {
@@ -178,12 +200,9 @@ if (require.main === module) {
 
     if (req.method === 'GET' && url === '/api/journals') {
       const r = await runEngine(['--list-journals']);
-      if (r.code === 0) {
-        try { sendJson(res, 200, JSON.parse(r.out.trim())); }
-        catch { sendJson(res, 500, { error: 'неожиданный вывод движка: ' + r.out.slice(0, 200) }); }
-      } else {
-        sendJson(res, 500, { error: r.err.trim() || 'движок завершился с кодом ' + r.code });
-      }
+      const list = r.code === 0 ? parseJournalsStdout(r.out) : null;
+      if (list) { sendJson(res, 200, list); }
+      else { sendJson(res, 500, { error: r.err.trim() || 'движок завершился с кодом ' + r.code }); }
       return;
     }
 
@@ -208,14 +227,18 @@ if (require.main === module) {
           buf = buf.slice(i + 1);
         }
       });
-      runChild.stderr.on('data', (c) => {
-        // служебные сообщения движка в stderr — на страницу текстом ошибки
-        applyEvent({ event: 'fatal', error: String(c) });
-      });
+      // stderr прогона — это штатные предупреждения движка (они и так пишутся в
+      // errors.log); на страницу они попадают ОДИН РАЗ и только при жёстком
+      // падении, когда движок не успел сам сообщить исход через поток событий.
+      let runErr = '';
+      runChild.stderr.on('data', (c) => { runErr += c; });
       runChild.on('close', (code) => {
         if (buf.trim()) applyEvent(parseEventLine(buf));
         // если движок оборвался без run_end — гасим running сами, сервер обязан остаться живым
-        if (uiState.running) applyEvent({ event: 'run_end', code: code == null ? 1 : code });
+        if (uiState.running) {
+          if (runErr.trim()) applyEvent({ event: 'fatal', error: runErr.trim() });
+          applyEvent({ event: 'run_end', code: code == null ? 1 : code });
+        }
         runChild = null;
       });
       runChild.on('error', (e) => {
@@ -236,6 +259,7 @@ if (require.main === module) {
       res.write('data: ' + JSON.stringify(uiState) + '\n\n');
       sseClients.add(res);
       req.on('close', () => { sseClients.delete(res); });
+      res.on('error', () => { sseClients.delete(res); }); // оборванный учителем поток не должен ронять сервер
       return;
     }
 
@@ -249,20 +273,34 @@ if (require.main === module) {
     }
 
     if (req.method === 'POST' && url === '/api/exit') {
+      // «Выход» во время прогона: сначала гасим движок (иначе его окно Chrome
+      // продолжал бы работать без страницы), потом сервер.
+      if (runChild) { try { runChild.kill(); } catch {} }
       sendJson(res, 200, { bye: true });
       setTimeout(() => process.exit(0), 100);
       return;
     }
 
     sendJson(res, 404, { error: 'неизвестный запрос ' + url });
+  }
+
+  // Непредвиденная ошибка в обработчике (занятый файл, оборванный запрос) не убивает
+  // сервер: «сервер жив» — обещание этой функции учителю.
+  const server = http.createServer((req, res) => {
+    Promise.resolve(handle(req, res)).catch((e) => {
+      try { sendJson(res, 500, { error: 'внутренняя ошибка сервера: ' + e.message }); } catch {}
+    });
   });
 
   server.listen(0, '127.0.0.1', () => {
     const addr = server.address();
     const url = 'http://127.0.0.1:' + addr.port + '/';
     console.log('gui-server: ' + url);
-    // открыть страницу в браузере учителя (стандартный способ для Windows)
-    spawn('cmd', ['/c', 'start', '', url], { cwd: ROOT, stdio: 'ignore' });
+    // открыть страницу в браузере учителя (стандартный способ для Windows);
+    // в интеграционных тестах браузер не поднимается
+    if (!process.env.SCHOOL_AUTO_NO_BROWSER) {
+      spawn('cmd', ['/c', 'start', '', url], { cwd: ROOT, stdio: 'ignore' });
+    }
   });
 
   // heartbeat для SSE, чтобы посредники не обрывали молчаливое соединение

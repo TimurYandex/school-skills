@@ -54,6 +54,8 @@ function post(url, body) {
 function updateButtons(running) {
   var anyChecked = document.querySelectorAll('#journals input:checked').length > 0;
   $('dry').disabled = $('real').disabled = !!running || !journalsLoaded || !anyChecked;
+  // во время прогона профиль Chrome занят движком: список и «Забыть» ждём до конца
+  $('reload').disabled = $('forget').disabled = !!running;
 }
 
 function selectedNames() {
@@ -87,6 +89,12 @@ function loadJournals() {
       box.appendChild(lab);
     });
     saveSel();
+  }).catch(function () {
+    // сервер уже остановлен (закрыли окно) — подсказать, как вернуться к работе
+    $('journals').textContent = '';
+    $('jerror').textContent = 'Сервер не отвечает. Закройте эту страницу и запустите запуск.bat заново.';
+    journalsLoaded = false;
+    updateButtons(currentRunning);
   });
 }
 

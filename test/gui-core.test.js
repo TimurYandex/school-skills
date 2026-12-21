@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 
 const {
   parseEventLine, initialUiState, runUiReducer,
-  journalFilterText, progressArchiveName,
+  journalFilterText, progressArchiveName, parseJournalsStdout,
 } = require('../gui-server.js');
 
 test('строка события парсится; мусор и пустота — null (страница не падает)', () => {
@@ -91,4 +91,15 @@ test('progressArchiveName: детерминированный ASCII-имя на 
   assert.strictEqual(name, 'progress-archive-2026-12-22T12-34-56.jsonl');
   // чистый ASCII — файл переживёт любую кодовую страницу
   assert.ok(!/[^\x20-\x7E]/.test(name));
+});
+
+test('parseJournalsStdout: берёт ПОСЛЕДНЯЮ строку-массив, шум движка до неё допустим', () => {
+  const arr = JSON.stringify([{ id: '1', name: 'Журнал А' }]);
+  assert.deepEqual(parseJournalsStdout(arr + '\n'), [{ id: '1', name: 'Журнал А' }]);
+  // collectJournals пишет log()-строки в stdout — список всё равно находится
+  const noisy = '{"event":"journal_item_skipped","item":"х"}\r\n' + arr + '\n';
+  assert.deepEqual(parseJournalsStdout(noisy), [{ id: '1', name: 'Журнал А' }]);
+  assert.strictEqual(parseJournalsStdout('вовсе не json\n'), null);
+  assert.strictEqual(parseJournalsStdout(''), null);
+  assert.strictEqual(parseJournalsStdout('{"a":1}'), null); // объект — не массив журналов
 });
