@@ -35,7 +35,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
-const { chromium } = require('playwright');
+const { chromium } = require('playwright-core');
 
 // ---------------------------------------------------------------- аргументы
 const argv = process.argv.slice(2);
