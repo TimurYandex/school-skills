@@ -162,7 +162,7 @@ if (require.main === module) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = (req.url || '/').split('?')[0];
+    let url = (req.url || '/').split('?')[0].replace(/\/{2,}/g, '/');
 
     if (req.method === 'GET' && url === '/') {
       const page = path.join(ROOT, 'public', 'index.html');
