@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<!-- Страница учителя для школы-авто. Работает только с локальным gui-server.js:
+     список журналов /api/journals, прогоны /api/run, живой прогресс по SSE. -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Школа-авто — проверки работ</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 12px; color: #1a1a1a; }
+  h1 { font-size: 1.4em; } h2 { font-size: 1.1em; margin-top: 1.4em; }
+  button { font-size: 1.05em; padding: 10px 16px; margin: 4px 6px 4px 0; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  .journal { display: block; padding: 4px 0; font-size: 1.02em; }
+  .err { color: #b00020; }
+  .note { color: #555; }
+  #status { font-weight: bold; margin: 10px 0; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { text-align: left; padding: 3px 8px; border-bottom: 1px solid #ddd; }
+  #selcount { color: #555; }
+</style>
+</head>
+<body>
+<h1>Школа-авто: автоматическая проверка работ в МЭШ</h1>
+
+<h2>1. Отметьте свои журналы</h2>
+<p><button id="reload">Обновить список</button> <span id="selcount"></span></p>
+<p id="jerror" class="err"></p>
+<div id="journals" class="note">Список загружается…</div>
+
+<h2>2. Запуск</h2>
+<button id="dry" disabled>Репетиция (ничего не сохраняется)</button>
+<button id="real" disabled>Боевой прогон</button>
+<button id="forget">Забыть уже сделанное</button>
+<button id="exit">Выход</button>
+<p id="status"></p>
+
+<h2>3. Прогресс</h2>
+<div id="progress" class="note">Прогонов ещё не было.</div>
+<p id="current"></p>
+<p id="errlist"></p>
+
+<script>
+'use strict';
+var SEL_KEY = 'school-auto-selected-names';
+var journalsLoaded = false;
+
+function $(id) { return document.getElementById(id); }
+function post(url, body) {
+  return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? '' : JSON.stringify(body) }).then(function (r) { return r.json().then(function (j) { return { code: r.status, json: j }; }); });
+}
+
+function updateButtons(running) {
+  var anyChecked = document.querySelectorAll('#journals input:checked').length > 0;
+  $('dry').disabled = $('real').disabled = !!running || !journalsLoaded || !anyChecked;
+}
+
+function selectedNames() {
+  return Array.prototype.map.call(document.querySelectorAll('#journals input:checked'), function (i) { return i.value; });
+}
+
+function loadJournals() {
+  $('journals').textContent = 'Список загружается… (если МЭШ попросит войти, откроется окно Chrome)';
+  $('jerror').textContent = '';
+  fetch('/api/journals').then(function (r) { return r.json(); }).then(function (data) {
+    if (data.error) {
+      $('journals').textContent = '';
+      $('jerror').textContent = data.error;
+      journalsLoaded = false; updateButtons(false);
+      return;
+    }
+    journalsLoaded = true;
+    var saved = [];
+    try { saved = JSON.parse(localStorage.getItem(SEL_KEY) || '[]'); } catch (e) {}
+    var box = $('journals');
+    box.innerHTML = '';
+    data.forEach(function (j) {
+      var lab = document.createElement('label');
+      lab.className = 'journal';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.value = j.name;
+      cb.checked = saved.indexOf(j.name) >= 0;
+      cb.addEventListener('change', function () { saveSel(); });
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(' ' + j.name));
+      box.appendChild(lab);
+    });
+    saveSel();
+  });
+}
+
+function saveSel() {
+  localStorage.setItem(SEL_KEY, JSON.stringify(selectedNames()));
+  $('selcount').textContent = 'Отмечено: ' + selectedNames().length;
+  updateButtons(currentRunning);
+}
+
+var currentRunning = false;
+
+function esc(t) { var d = document.createElement('div'); d.textContent = String(t == null ? '' : t); return d.innerHTML; }
+
+function render(s) {
+  currentRunning = s.running;
+  updateButtons(s.running);
+  $('status').textContent = s.running
+    ? (s.mode === 'dry' ? 'Идёт репетиция…' : 'Идёт боевой прогон…')
+    : (s.exitCode === null ? '' : (s.exitCode === 0 ? 'Готово, код 0.' : 'Завершено с кодом ' + s.exitCode + ' — см. ошибки ниже.'));
+  if (!s.order || s.order.length === 0) {
+    $('progress').innerHTML = '<span class="note">Прогонов ещё не было.</span>';
+  } else {
+    var rows = '<table><tr><th>Журнал</th><th>Готово</th><th>Ошибки</th></tr>';
+    s.order.forEach(function (id) {
+      var j = s.journals[id] || {};
+      rows += '<tr><td>' + esc(j.name) + '</td><td>' + (j.done || 0) + ' / ' + (j.total == null ? '?' : j.total) +
+        '</td><td class="' + ((j.errors || 0) ? 'err' : '') + '">' + (j.errors || 0) + '</td></tr>';
+    });
+    $('progress').innerHTML = rows + '</table>';
+  }
+  $('current').textContent = s.current ? 'Сейчас: ' + s.current : '';
+  var errs = (s.errors || []).slice(-5);
+  $('errlist').innerHTML = errs.length
+    ? '<span class="err">Ошибки (последние ' + errs.length + '):</span><br>' +
+      errs.map(function (e) { return '<span class="err">' + esc(e.student ? e.student + ': ' + e.text : e.text) + '</span>'; }).join('<br>')
+    : '';
+}
+
+var es = new EventSource('/api/events');
+es.onmessage = function (m) { try { render(JSON.parse(m.data)); } catch (e) {} };
+
+$('reload').addEventListener('click', loadJournals);
+$('dry').addEventListener('click', function () { post('/api/run', { mode: 'dry', journals: selectedNames() }); });
+$('real').addEventListener('click', function () {
+  if (confirm('Боевой прогон: оценки будут реально сохранены в МЭШ. Начать?')) {
+    post('/api/run', { mode: 'real', journals: selectedNames() });
+  }
+});
+$('forget').addEventListener('click', function () {
+  if (confirm('Забыть уже сделанное? Следующий прогон заново проверит всех учеников. (Старая память сохранится в архивный файл.)')) {
+    post('/api/forget').then(function () { $('status').textContent = 'Память очищена (старая сохранена в архив).'; });
+  }
+});
+$('exit').addEventListener('click', function () {
+  if (confirm('Остановить программу?')) {
+    post('/api/exit').then(function () { $('status').textContent = 'Сервер остановлен, страницу можно закрыть.'; });
+  }
+});
+
+loadJournals();
+</script>
+</body>
+</html>
