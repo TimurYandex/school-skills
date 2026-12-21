@@ -307,6 +307,16 @@ async function shot(page, tag) {
   } catch { return null; }
 }
 
+// Чистый предикат: по тексту страницы распознать экран входа МЭШ. Сессия в профиле
+// имеет срок жизни: истёкшая тихо редиректит журнальную страницу на «Вход», и без
+// этого recognania скрипт молча смотрел бы на чужую страницу все 60 секунд таймаута.
+// Признаки взяты с реального экрана входа (скрин err_fatal): кнопка «Войти» и ссылка
+// «Как получить доступ?» — на журнальных страницах такой пары нет.
+function loginPageDetected(text) {
+  const t = String(text == null ? '' : text);
+  return /Войти/.test(t) && /Как получить доступ/.test(t);
+}
+
 // ---------------------------------------------------------------- сбор журналов
 // Открывает /journal/my, заходит в первый попавшийся журнал, раскрывает выпадающий
 // список журналов и читает их все (ID журнала зашит в data-test-id пункта).
@@ -321,6 +331,9 @@ async function collectJournals(page) {
   try {
     await firstLink.waitFor({ state: 'visible', timeout: 8000 });
   } catch {
+    if (loginPageDetected(await page.evaluate(() => document.body.innerText).catch(() => ''))) {
+      throw new Error('МЭШ просит вход — сессия в профиле истекла. Запустите заново первый-вход-в-школу.bat (один раз, вход в открывшемся окне), затем повторите прогон');
+    }
     const par = page.locator(SEL.classListSection).first();
     await par.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
     await par.click();
@@ -850,5 +863,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile, journalLoadOutcome, cardRetryDecision };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir, parseRegQueryValue, findChrome, parseJournalFilterFile, journalLoadOutcome, cardRetryDecision, loginPageDetected };
 if (require.main === module) main();
