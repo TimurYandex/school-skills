@@ -1,5 +1,5 @@
 {
-  "userDataDir": "Z:\\Strata\\school-auto\\chrome-automation-profile",
+  "userDataDir": "chrome-automation-profile",
   "profileDirectory": "Default",
   "startUrl": "https://school.mos.ru/teacher/study-process/journal/my",
   "targetAnswer": "Почти всегда",

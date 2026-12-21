@@ -68,6 +68,19 @@ function isDefaultChromeUserDataDir(dir, env) {
   return got === def;
 }
 
+// ---------------------------------------------------------------- пути конфигу
+// userDataDir ДОПУСТИМО ОТНОСИТЕЛЬНЫЙ: разрешаем от каталога файла конфигурации,
+// чтобы папку со скриптом можно было перенести на любой компьютер без правки
+// school-config.json. Пусто / ключа нет = стандартное место:
+// chrome-automation-profile рядом со скриптом. Абсолютный путь — как есть.
+function resolveUserDataDir(raw, configPath) {
+  const val = String(raw == null ? '' : raw).trim() || 'chrome-automation-profile';
+  if (path.isAbsolute(val)) return path.normalize(val);
+  return path.resolve(path.dirname(configPath), val);
+}
+// Реальный каталог профиля: из конфига (может быть относительным) -> абсолютный путь.
+const USER_DATA_DIR = resolveUserDataDir(CFG.userDataDir, CONFIG_PATH);
+
 // ---------------------------------------------------------------- селекторы (проверены на живой странице)
 const SEL = {
   journalSelect: '[data-test-id="leftControlHeadSelectGroup-selectSingleWrapper"]',
@@ -547,7 +560,7 @@ async function main() {
     errlog('targetAnswer "' + TARGET_ANSWER + '" недопустим; можно: ' + OPTS.join(', '));
     process.exit(2);
   }
-  if (isDefaultChromeUserDataDir(CFG.userDataDir)) {
+  if (isDefaultChromeUserDataDir(USER_DATA_DIR)) {
     errlog('userDataDir в school-config.json — дефолтный каталог Chrome ("User Data"). С Chrome 136 его автоматизировать нельзя: окно откроется, но управлять им не получится. Укажите в school-config.json отдельную папку (например, chrome-automation-profile в этой папке) и profileDirectory "Default"; первый вход в school.mos.ru — файл первый-вход-в-школу.bat.');
     process.exit(2);
   }
@@ -560,7 +573,7 @@ async function main() {
   let ctx = null;
   let exitCode = 0;
   try {
-    ctx = await chromium.launchPersistentContext(CFG.userDataDir, {
+    ctx = await chromium.launchPersistentContext(USER_DATA_DIR, {
       channel: 'chrome',
       headless: false,
       args: ['--profile-directory=' + CFG.profileDirectory],
@@ -588,5 +601,5 @@ async function main() {
 }
 
 // Чистая логика — наружу для тестов; сам прогон стартует только при прямом запуске файла.
-module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir };
+module.exports = { loadDone, matchJournals, matchStudents, OPTS, GROUP_SIZE, groupCount, attrEsc, studentLocator, ensurePageAlive, isDefaultChromeUserDataDir, resolveUserDataDir };
 if (require.main === module) main();
