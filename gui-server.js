@@ -167,6 +167,8 @@ if (require.main === module) {
   // Один вызов движка с собором stdout/stderr в строки (с предохранителем:
   // зависший Chrome не должен держать запрос вечно). 5 минут: холодный пуск
   // Chrome + МЭШ в --list-journals реально занимает больше двух минут.
+  // timeoutMs = 0 — без предохранителя (для --list-journals: там окно входа
+  // живёт, пока учитель сам его не закроет, и движок честно ждёт его входа).
   function runEngine(args, timeoutMs = 300000) {
     return new Promise((resolve) => {
       const child = spawn(process.execPath, [ENGINE].concat(args), { cwd: ROOT });
@@ -175,6 +177,7 @@ if (require.main === module) {
       let done = false;
       const finish = (code) => { if (!done) { done = true; clearTimeout(timer); resolve({ code, out, err }); } };
       const timer = setTimeout(() => { err += (err ? '\n' : '') + 'движок не ответил за отведённое время (Chrome, вероятно, завис)'; child.kill(); finish(124); }, timeoutMs);
+      if (timeoutMs <= 0) clearTimeout(timer);
       timer.unref();
       child.stdout.on('data', (c) => { out += c; });
       child.stderr.on('data', (c) => { err += c; });
@@ -199,7 +202,8 @@ if (require.main === module) {
     }
 
     if (req.method === 'GET' && url === '/api/journals') {
-      const r = await runEngine(['--list-journals']);
+      // без таймаута: движок держит окно входа открытым, пока учитель входит сам
+      const r = await runEngine(['--list-journals'], 0);
       const list = r.code === 0 ? parseJournalsStdout(r.out) : null;
       if (list) { sendJson(res, 200, list); }
       else { sendJson(res, 500, { error: r.err.trim() || 'движок завершился с кодом ' + r.code }); }

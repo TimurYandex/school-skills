@@ -324,10 +324,35 @@ function formatJournalsJson(list) {
   return JSON.stringify(list.map((j) => ({ id: j.id, name: j.name })));
 }
 
+// Ждём входа УЧИТЕЛЯ в открытом окне (режим --list-journals): окно принадлежит
+// человеку — вход в МЭШ долгий (Госуслуги, СМС, капчи). Выход: либо на странице
+// появился журнал (вход прошёл), либо учитель сам закрыл окно (оцениваем по
+// погибшей page). Никакого нашего таймаута здесь нет намеренно.
+async function waitTeacherLogin(page) {
+  for (;;) {
+    let txt;
+    try { txt = await page.evaluate(() => document.body.innerText); }
+    catch { throw new Error('окно входа закрыто, вход не завершён — нажмите «Обновить список», когда будете готовы'); }
+    if (!loginPageDetected(txt)) {
+      try {
+        if (!/study-process\/journal\/my/.test(page.url())) {
+          await page.goto(CFG.startUrl, { timeout: CFG.navTimeoutMs });
+        }
+        await page.waitForSelector('a[href*="study-process/journal/my/"]', { state: 'visible', timeout: 10000 });
+        return;
+      } catch {}
+    }
+    try { await page.waitForTimeout(2000); }
+    catch { throw new Error('окно входа закрыто, вход не завершён — нажмите «Обновить список», когда будете готовы'); }
+  }
+}
+
 // ---------------------------------------------------------------- сбор журналов
 // Открывает /journal/my, заходит в первый попавшийся журнал, раскрывает выпадающий
 // список журналов и читает их все (ID журнала зашит в data-test-id пункта).
-async function collectJournals(page) {
+// keepLoginWindow=true (режим --list-journals для GUI): при экране входа окно НЕ
+// закрывается — ждём, пока учитель войдёт сам или закроет окно сам.
+async function collectJournals(page, keepLoginWindow) {
   await page.goto(CFG.startUrl, { timeout: CFG.navTimeoutMs });
   await dismissCookie(page);
 
@@ -339,12 +364,14 @@ async function collectJournals(page) {
     await firstLink.waitFor({ state: 'visible', timeout: 8000 });
   } catch {
     if (loginPageDetected(await page.evaluate(() => document.body.innerText).catch(() => ''))) {
-      throw new Error('МЭШ просит вход — сессия в профиле истекла. Запустите заново первый-вход-в-школу.bat (один раз, вход в открывшемся окне), затем повторите прогон');
+      if (keepLoginWindow) { await waitTeacherLogin(page); }
+      else throw new Error('МЭШ просит вход — сессия в профиле истекла. Запустите заново первый-вход-в-школу.bat (один раз, вход в открывшемся окне), затем повторите прогон');
+    } else {
+      const par = page.locator(SEL.classListSection).first();
+      await par.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
+      await par.click();
+      await firstLink.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
     }
-    const par = page.locator(SEL.classListSection).first();
-    await par.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
-    await par.click();
-    await firstLink.waitFor({ state: 'visible', timeout: CFG.navTimeoutMs });
   }
   await firstLink.click();
   await page.waitForSelector(SEL.journalSelect, { timeout: CFG.navTimeoutMs });
@@ -831,12 +858,13 @@ async function main() {
       ctx = await chromium.launchPersistentContext(USER_DATA_DIR, {
         executablePath: chromeExe,
         headless: false,
+        chromiumSandbox: true, // без этого Playwright передаёт Chrome --no-sandbox и окно показывает предупреждение
         args: ['--profile-directory=' + CFG.profileDirectory],
       });
       const page = ctx.pages()[0] || (await ctx.newPage());
       page.setDefaultTimeout(CFG.actionTimeoutMs);
       page.setDefaultNavigationTimeout(CFG.navTimeoutMs);
-      const list = await collectJournals(page);
+      const list = await collectJournals(page, true);
       await ctx.close();
       ctx = null;
       console.log(formatJournalsJson(list));
@@ -876,6 +904,7 @@ async function main() {
     ctx = await chromium.launchPersistentContext(USER_DATA_DIR, {
       executablePath: chromeExe,
       headless: false,
+      chromiumSandbox: true, // без этого Playwright передаёт Chrome --no-sandbox и окно показывает предупреждение
       args: ['--profile-directory=' + CFG.profileDirectory],
     });
     const page = ctx.pages()[0] || (await ctx.newPage());
